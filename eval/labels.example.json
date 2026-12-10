@@ -1,0 +1,5 @@
+[
+  { "caseId": "<case id>", "a": "<document id>", "b": "<document id>", "kinds": ["SHARES_ENTITY"] },
+  { "caseId": "<case id>", "a": "<document id>", "b": "<document id>", "kinds": ["REFERENCES", "SHARES_ENTITY"] },
+  { "caseId": "<case id>", "a": "<document id>", "b": "<document id>", "kinds": [] }
+]

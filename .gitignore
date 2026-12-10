@@ -1,0 +1,18 @@
+node_modules/
+dist/
+logs/
+.env
+*.log
+# winston-daily-rotate-file audit indexes
+.*-audit.json
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Hand-labelled eval pairs (case and document ids)
+eval/labels.json

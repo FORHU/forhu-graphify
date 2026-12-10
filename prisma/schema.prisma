@@ -1,0 +1,274 @@
+// Graphify's own database (ADR 0001). ilovelawyer-api never reads it, and graphify never reads the API's.
+// Entity and Mention arrived with Phase 2; Community and the rebuild columns with Phase 3.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum GraphDocumentStatus {
+  ACTIVE
+  ARCHIVED
+}
+
+enum EdgeKind {
+  DUPLICATE
+  VERSION_OF
+  SIMILAR_CONTENT
+  SHARES_ENTITY
+  REFERENCES
+  SAME_THREAD
+  SAME_EVENT
+}
+
+/// How a link was found (borrowed from the graphify tool's audit trail).
+enum EdgeProvenance {
+  EXTRACTED
+  INFERRED
+  AMBIGUOUS
+}
+
+/// What a mention names. Phase 2 extraction (gpt-5.6-luna) returns these.
+enum EntityType {
+  PERSON
+  ORGANIZATION
+  DATE
+  EVENT
+  AMOUNT
+  ADDRESS
+  ACCOUNT_OR_ID
+  DOCUMENT_REF
+  LAW_OR_CLAUSE
+}
+
+/// For DOCUMENT_REF and ACCOUNT_OR_ID: SELF when the document carries the identifier itself (its own invoice
+/// number), CITED when it points at another document. REFERENCES links a CITED mention to a SELF one.
+enum MentionRole {
+  SELF
+  CITED
+}
+
+enum CaseBuildStatus {
+  PENDING
+  RUNNING
+  SUCCEEDED
+  FAILED
+}
+
+/// One row per ilovelawyer-api Document that reached READY. `id` is the API's Document.id.
+model GraphDocument {
+  id                 String              @id
+  caseId             String
+  tenantCode         String
+  name               String
+  mimeType           String?
+  /// The API's Document.extractionRevision this row was built from; a repeat event for it is skipped.
+  extractionRevision String?
+  /// SHA-256 of the normalised text, for exact DUPLICATE links.
+  contentHash        String?
+  /// 64-bit simhash for near-copies, stored as a signed BIGINT.
+  simhash            BigInt?
+  /// Average of the API's chunk embeddings (text-embedding-3-small). Read and written with raw SQL:
+  /// Prisma can't model pgvector. HNSW cosine index is in the init migration's SQL.
+  centroid           Unsupported("vector(1536)")?
+  status             GraphDocumentStatus @default(ACTIVE)
+  /// The extractionRevision luna last read for entities; equal to extractionRevision when its mentions are current.
+  entitiesRevision   String?
+  /// Normalised email subject ("re:", "fwd:" removed) when the text has email headers, for SAME_THREAD links.
+  threadKey          String?
+  /// The group the case rebuild (Louvain) put it in; null for a document with no links, or in a group of one.
+  communityId        String?
+  /// PageRank over the case's visible links, scaled so the case's top document is 1. Draws the bigger dots.
+  pageRank           Float               @default(0)
+  processedAt        DateTime?
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+
+  outgoingEdges DocumentEdge[] @relation("EdgeSource")
+  incomingEdges DocumentEdge[] @relation("EdgeTarget")
+  mentions      Mention[]
+  community     Community?     @relation(fields: [communityId], references: [id], onDelete: SetNull)
+  batchItem     BatchItem?
+
+  @@index([caseId])
+  @@index([caseId, contentHash])
+  @@index([caseId, threadKey])
+}
+
+/// One person, organisation, amount, date, event, address, identifier or clause in a case, merged across
+/// spellings ("M. Reyes" = "Maria Reyes"). Case-scoped: the same name in two cases is two entities.
+model Entity {
+  id            String     @id @default(uuid())
+  caseId        String
+  type          EntityType
+  /// The fullest spelling seen, shown in link reasons ("Both mention Maria Reyes").
+  canonicalName String
+  /// Normalised keys of other spellings merged into it, so an exact match finds them next time without asking luna.
+  aliases       String[]   @default([])
+  /// What exact matching compares (utils/entity-normalize.ts): "maria reyes", "GBP 1200.00", "2026-03-14".
+  normalizedKey String
+  /// ln((N + 1) / (df + 0.5)) over the case's active documents: an entity in every document says little.
+  idf           Float      @default(0)
+  documentCount Int        @default(0)
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
+
+  mentions Mention[]
+
+  @@unique([caseId, type, normalizedKey])
+  @@index([caseId])
+}
+
+/// Where a document names an entity: the evidence behind SHARES_ENTITY, REFERENCES and SAME_EVENT links.
+model Mention {
+  id         String       @id @default(uuid())
+  caseId     String
+  entityId   String
+  documentId String
+  chunkIndex Int
+  page       Int?
+  /// The words as written ("M. Reyes").
+  text       String
+  /// Its normalised key ("m reyes"). Lets the entity drop a spelling once the last mention using it is gone.
+  /// Null for mentions saved before Phase 5.
+  key        String?
+  /// The sentence it sits in, copied from the chunk and checked against it; 280 characters at most.
+  quote      String
+  role       MentionRole?
+  createdAt  DateTime     @default(now())
+
+  entity   Entity        @relation(fields: [entityId], references: [id], onDelete: Cascade)
+  document GraphDocument @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@index([caseId])
+  @@index([documentId])
+  @@index([entityId])
+}
+
+/// A link between two documents of one case. Undirected kinds store the smaller id as the source.
+model DocumentEdge {
+  id             String         @id @default(uuid())
+  caseId         String
+  sourceDocId    String
+  targetDocId    String
+  kind           EdgeKind
+  weight         Float          @default(1)
+  confidence     Float
+  provenance     EdgeProvenance
+  /// Plain words for the client: "Both name M. Reyes". Never a legal judgment (ADR 0018 in ilovelawyer-api).
+  reason         String
+  /// [{ documentId, page, quote }] with quotes of 280 characters at most.
+  evidence       Json           @default("[]")
+  /// The client said "these aren't related". Never shown again for this case, and kept across rebuilds.
+  hiddenByClient Boolean        @default(false)
+  /// Model that produced it, when one did (gpt-5.6-luna); null for code-only links.
+  model          String?
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  source GraphDocument @relation("EdgeSource", fields: [sourceDocId], references: [id], onDelete: Cascade)
+  target GraphDocument @relation("EdgeTarget", fields: [targetDocId], references: [id], onDelete: Cascade)
+
+  @@unique([sourceDocId, targetDocId, kind])
+  @@index([caseId])
+  @@index([targetDocId])
+}
+
+/// A group of closely linked documents in one case (Louvain), coloured as one in the client's graph view.
+/// Kept across rebuilds while its members stay mostly the same, so its colour and label don't jump around.
+model Community {
+  id        String          @id @default(uuid())
+  caseId    String
+  /// luna's short name for the group ("Deposit", "Damage and repairs"); null until named, or when it may not be.
+  label     String?
+  /// The member document ids at the last rebuild, compared with the next rebuild's groups to carry ids and labels over.
+  memberIds String[]        @default([])
+  createdAt DateTime        @default(now())
+  updatedAt DateTime        @updatedAt
+
+  documents GraphDocument[]
+
+  @@index([caseId])
+}
+
+/// One per case rebuild. Drives the debounce, and its token counts are reported back to the API for LlmUsage.
+model CaseBuild {
+  id                  String          @id @default(uuid())
+  caseId              String
+  version             Int
+  status              CaseBuildStatus @default(PENDING)
+  readySetFingerprint String?
+  tokensIn            Int             @default(0)
+  tokensOut           Int             @default(0)
+  costUsd             Decimal         @default(0) @db.Decimal(10, 6)
+  errorCode           String?
+  startedAt           DateTime        @default(now())
+  finishedAt          DateTime?
+
+  @@unique([caseId, version])
+  @@index([caseId])
+}
+
+enum BatchItemStatus {
+  PENDING
+  SUBMITTED
+  DONE
+  SKIPPED
+  FAILED
+}
+
+enum ExtractionBatchStatus {
+  SUBMITTED
+  COMPLETED
+  FAILED
+}
+
+/// A document the backfill read for entities through the OpenAI Batch API (half price, within 24 h) instead
+/// of a direct call. One row per document; it goes when the document does.
+model BatchItem {
+  documentId String          @id
+  caseId     String
+  /// The extractionRevision queued; a document whose text changed since is skipped (its new revision is read directly).
+  revision   String
+  status     BatchItemStatus @default(PENDING)
+  batchId    String?
+  attempts   Int             @default(0)
+  /// A short reason for SKIPPED or FAILED (no document text).
+  note       String?
+  createdAt  DateTime        @default(now())
+  updatedAt  DateTime        @updatedAt
+
+  document GraphDocument    @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  batch    ExtractionBatch? @relation(fields: [batchId], references: [id], onDelete: SetNull)
+
+  @@index([status, createdAt])
+  @@index([batchId])
+}
+
+/// One OpenAI batch job. Its input and output files are deleted from OpenAI once read.
+model ExtractionBatch {
+  id            String                @id @default(uuid())
+  openaiBatchId String                @unique
+  status        ExtractionBatchStatus @default(SUBMITTED)
+  requestCount  Int
+  documentCount Int
+  /// OpenAI's own status when it last changed (validating, in_progress, completed, expired...), for the status script.
+  openaiStatus  String?
+  submittedAt   DateTime              @default(now())
+  finishedAt    DateTime?
+
+  items BatchItem[]
+
+  @@index([status])
+}
+
+/// SQS can deliver a message twice; an event id seen here is skipped.
+model ProcessedEvent {
+  eventId     String   @id
+  type        String
+  processedAt DateTime @default(now())
+}

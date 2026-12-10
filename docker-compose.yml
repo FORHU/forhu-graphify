@@ -1,0 +1,89 @@
+# Local development for graphify.
+# Host ports differ from ilovelawyer-api's own compose (Postgres 5432, Redis 6379), so both stacks run at once.
+# There is no SQS here on purpose: locally, graphify reads the API's LocalStack (localhost:4566), the same
+# queue the API publishes to (graphify-events, created by the API's LocalStack scripts).
+
+services:
+  graphify-postgres:
+    image: pgvector/pgvector:pg16
+    container_name: graphify-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: graphify
+    ports:
+      - "${GRAPHIFY_POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - graphify_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d graphify"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  graphify-redis:
+    image: redis:7-alpine
+    container_name: graphify-redis
+    command: redis-server --requirepass password
+    ports:
+      - "${GRAPHIFY_REDIS_PORT:-6380}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "password", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  graphify-api:
+    build: .
+    container_name: graphify-api
+    environment:
+      NODE_ENV: production
+      PORT: 3005
+      DATABASE_URL: postgresql://postgres:password@graphify-postgres:5432/graphify
+      REDIS_URL: redis://:password@graphify-redis:6379
+      GRAPHIFY_API_KEY: ${GRAPHIFY_API_KEY:-local-graphify-key}
+      GRAPHIFY_CALLBACK_SECRET: ${GRAPHIFY_CALLBACK_SECRET:-local-graphify-callback-secret}
+    # Applies pending migrations (the first one turns on pgvector), then starts the server.
+    command: ["sh", "-c", "npx prisma migrate deploy && node dist/server.js"]
+    ports:
+      - "${GRAPHIFY_PORT:-3005}:3005"
+    depends_on:
+      graphify-postgres:
+        condition: service_healthy
+      graphify-redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Reads graphify-events from the API's LocalStack and calls the API on the host, so it starts after the
+  # API's own compose stack (LocalStack on 4566) and the API (3001) are running.
+  graphify-worker:
+    build: .
+    container_name: graphify-worker
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://postgres:password@graphify-postgres:5432/graphify
+      REDIS_URL: redis://:password@graphify-redis:6379
+      GRAPHIFY_API_KEY: ${GRAPHIFY_API_KEY:-local-graphify-key}
+      GRAPHIFY_CALLBACK_SECRET: ${GRAPHIFY_CALLBACK_SECRET:-local-graphify-callback-secret}
+      ILOVELAWYER_API_URL: ${ILOVELAWYER_API_URL:-http://host.docker.internal:3001}
+      AWS_REGION: ${AWS_REGION:-ap-southeast-1}
+      AWS_SQS_ENDPOINT: ${AWS_SQS_ENDPOINT:-http://host.docker.internal:4566}
+      GRAPHIFY_EVENTS_QUEUE_URL: ${GRAPHIFY_EVENTS_QUEUE_URL:-http://host.docker.internal:4566/000000000000/graphify-events}
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      # Phase 2 entity extraction; empty means free links only.
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      GRAPHIFY_LLM_MODEL: ${GRAPHIFY_LLM_MODEL:-gpt-5.6-luna}
+      GRAPHIFY_BATCH_ENABLED: ${GRAPHIFY_BATCH_ENABLED:-true}
+    command: ["node", "dist/worker.js"]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      graphify-api:
+        condition: service_started
+    restart: unless-stopped
+
+volumes:
+  graphify_postgres_data:
