@@ -1,0 +1,245 @@
+name: Deploy Dev
+
+# FORHU/forhu-graphify → the shared dev host (ap-southeast-1).
+#
+# Deploys TWO containers from one image: graphify-api (dist/server.js, the
+# Dockerfile's CMD) and graphify-worker (dist/worker.js, which reads the
+# graphify-events queue). They share one env file; only the api publishes a port.
+#
+# BEFORE THE FIRST RUN
+#   1. Repository variable:
+#        AWS_DEV_DEPLOY_ROLE_ARN = arn:aws:iam::617163942417:role/forhu-deploy
+#   2. In the `staging` environment (the estate's name for dev — see the other
+#      FORHU repos), set:
+#        GRAPHIFY_API_KEY          must equal ilovelawyer-api's own
+#        GRAPHIFY_CALLBACK_SECRET  must equal ilovelawyer-api's own
+#        OPENAI_API_KEY            optional; without it graphify makes only the free links
+#   3. DATABASE_URL and REDIS_URL are NOT set here. They come from the host's
+#      /opt/forhu-dev/credentials/graphify.env, which points at graphify's own
+#      pgvector container. Setting them here would override the host and send
+#      migrations somewhere else.
+
+on:
+  # Deploy the exact commit a merged PR approved, rather than relying on the
+  # follow-up PushEvent, which can be delayed or absent.
+  pull_request:
+    types: [closed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or SHA to deploy (blank = the branch you ran this from)"
+        required: false
+
+concurrency:
+  group: forhu-dev-graphify
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-southeast-1
+  ACCOUNT_ID: "617163942417"
+  INSTANCE_ID: i-0f95a93145ea25e7a
+  ECR_REPOSITORY: forhu-graphify
+  CONTAINER: graphify-api
+  WORKER_CONTAINER: graphify-worker
+  NETWORK: forhu-dev
+  # Allocated in /etc/caddy/sites/00-PORTS.md. No Caddy vhost: graphify has no
+  # public hostname. ilovelawyer-api reaches it at http://graphify-api:3005 on
+  # the forhu-dev network; 4110 is for debugging from the host only.
+  HOST_PORT: "4110"
+  APP_PORT: "3005"
+  ENV_PARAM: /forhu-dev/forhu-graphify/env
+  SHARED_ENV: /opt/forhu-dev/credentials/graphify.env
+  MERGED_ENV: /opt/forhu-dev/forhu-graphify.env
+
+jobs:
+  deploy:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
+    name: Build and deploy (graphify dev)
+    # Native arm64: the host is Graviton. An amd64 image pulls cleanly and then
+    # dies with "exec format error". Do not cross-build under QEMU.
+    runs-on: ubuntu-24.04-arm
+    environment: staging
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha || github.event.inputs.ref || github.ref_name }}
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEV_DEPLOY_ROLE_ARN || 'arn:aws:iam::617163942417:role/forhu-deploy' }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Resolve image tag
+        id: tag
+        run: |
+          # dev- prefix so a dev image can never be mistaken for a production tag.
+          echo "tag=dev-$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "registry=${{ env.ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com" >> "$GITHUB_OUTPUT"
+
+      - name: Login to Amazon ECR
+        run: |
+          aws ecr get-login-password --region "${{ env.AWS_REGION }}" \
+            | docker login --username AWS --password-stdin "${{ steps.tag.outputs.registry }}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          platforms: linux/arm64
+          provenance: false
+          tags: ${{ steps.tag.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.tag.outputs.tag }}
+
+      # Anything unset is omitted rather than written empty: an empty value looks
+      # configured and silently disables whatever reads it.
+      - name: Publish project env to Parameter Store
+        env:
+          GRAPHIFY_API_KEY: ${{ secrets.GRAPHIFY_API_KEY }}
+          GRAPHIFY_CALLBACK_SECRET: ${{ secrets.GRAPHIFY_CALLBACK_SECRET }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GRAPHIFY_LLM_MODEL: ${{ vars.GRAPHIFY_LLM_MODEL }}
+          GRAPHIFY_LLM_ENABLED: ${{ vars.GRAPHIFY_LLM_ENABLED }}
+          GRAPHIFY_BATCH_ENABLED: ${{ vars.GRAPHIFY_BATCH_ENABLED }}
+          JSON_BODY_LIMIT: ${{ vars.JSON_BODY_LIMIT }}
+          LOG_LEVEL: ${{ vars.LOG_LEVEL }}
+          LOG_RETENTION_DAYS: ${{ vars.LOG_RETENTION_DAYS }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          # src/server.ts throws when these are missing under NODE_ENV=production,
+          # so the container would crash-loop. Fail here instead, where the reason
+          # is visible.
+          if [ -z "${GRAPHIFY_API_KEY:-}" ] || [ -z "${GRAPHIFY_CALLBACK_SECRET:-}" ]; then
+            echo "::error::GRAPHIFY_API_KEY and GRAPHIFY_CALLBACK_SECRET must both be set in the staging environment. They must equal ilovelawyer-api's values of the same names."
+            exit 1
+          fi
+
+          printf 'NODE_ENV=production\n'            > env.tmp
+          printf 'PORT=%s\n' '${{ env.APP_PORT }}' >> env.tmp
+          printf 'AWS_REGION=%s\n' '${{ env.AWS_REGION }}' >> env.tmp
+
+          # Container name on the forhu-dev network, not a public hostname: the
+          # worker reads documents back through the API's internal routes.
+          printf 'ILOVELAWYER_API_URL=http://ilovelawyer-api-dev:3001\n' >> env.tmp
+
+          # dev- prefixed. This host shares ap-southeast-1 with PH production, so
+          # an unprefixed queue name IS production's and a dev worker on it would
+          # eat real users' jobs. GRAPHIFY_EVENTS_DLQ_URL is left unset on purpose:
+          # config.ts defaults it to this URL + "-dlq", which is the real queue.
+          Q=https://sqs.${{ env.AWS_REGION }}.amazonaws.com/${{ env.ACCOUNT_ID }}
+          printf 'GRAPHIFY_EVENTS_QUEUE_URL=%s/dev-graphify-events\n' "$Q" >> env.tmp
+
+          # No AWS_SQS_ENDPOINT: that is LocalStack for local dev only. Set here it
+          # would point the SDK at a host that does not exist.
+          # No AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY: the host's instance role
+          # grants dev-* queues. An empty pair makes the SDK skip its provider
+          # chain and fail with "Resolved credential object is not valid".
+
+          # Written only when set. `add` returns 0 on purpose: under `set -e` a bare
+          # `[ -n "$x" ] && printf ...` aborts the step on the first empty value.
+          add() { [ -n "${2:-}" ] && printf '%s=%s\n' "$1" "$2" >> env.tmp; return 0; }
+
+          add GRAPHIFY_API_KEY         "${GRAPHIFY_API_KEY:-}"
+          add GRAPHIFY_CALLBACK_SECRET "${GRAPHIFY_CALLBACK_SECRET:-}"
+          add OPENAI_API_KEY           "${OPENAI_API_KEY:-}"
+          add GRAPHIFY_LLM_MODEL       "${GRAPHIFY_LLM_MODEL:-}"
+          add GRAPHIFY_LLM_ENABLED     "${GRAPHIFY_LLM_ENABLED:-}"
+          add GRAPHIFY_BATCH_ENABLED   "${GRAPHIFY_BATCH_ENABLED:-}"
+          add JSON_BODY_LIMIT          "${JSON_BODY_LIMIT:-}"
+          add LOG_LEVEL                "${LOG_LEVEL:-}"
+          add LOG_RETENTION_DAYS       "${LOG_RETENTION_DAYS:-}"
+
+          aws ssm put-parameter \
+            --name "${{ env.ENV_PARAM }}" \
+            --type SecureString --overwrite \
+            --value "file://env.tmp" \
+            --region "${{ env.AWS_REGION }}" > /dev/null
+          rm -f env.tmp
+
+      - name: Deploy via SSM
+        id: send
+        env:
+          REGISTRY: ${{ steps.tag.outputs.registry }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          IMAGE="${REGISTRY}/${{ env.ECR_REPOSITORY }}:${TAG}"
+
+          COMMANDS=(
+            "set -euo pipefail"
+            # DATABASE_URL and REDIS_URL come from the host file; the rest from SSM.
+            # The host file is first so a stray copy in SSM cannot win.
+            "test -s ${{ env.SHARED_ENV }} || { echo 'missing ${{ env.SHARED_ENV }} - DATABASE_URL for graphify-postgres and REDIS_URL live there'; exit 1; }"
+            "cat ${{ env.SHARED_ENV }} > ${{ env.MERGED_ENV }}"
+            "aws ssm get-parameter --name ${{ env.ENV_PARAM }} --with-decryption --region ${{ env.AWS_REGION }} --query Parameter.Value --output text >> ${{ env.MERGED_ENV }}"
+            "chmod 600 ${{ env.MERGED_ENV }}"
+            "docker inspect -f '{{.State.Health.Status}}' graphify-postgres | grep -qx healthy || { echo 'graphify-postgres is not healthy'; exit 1; }"
+            "aws ecr get-login-password --region ${{ env.AWS_REGION }} | docker login --username AWS --password-stdin ${REGISTRY}"
+            "docker container prune -f || true"
+            "docker image prune -af || true"
+            "docker pull --platform linux/arm64 ${IMAGE}"
+            # The first migration turns on pgvector, which needs the owning
+            # superuser - graphify's own Postgres, not the shared one.
+            "docker run --rm --platform linux/arm64 --network ${{ env.NETWORK }} --env-file ${{ env.MERGED_ENV }} --entrypoint npx ${IMAGE} prisma migrate deploy"
+            "docker rm -f ${{ env.CONTAINER }} 2>/dev/null || true"
+            "docker run -d --name ${{ env.CONTAINER }} --restart unless-stopped --platform linux/arm64 --network ${{ env.NETWORK }} --env-file ${{ env.MERGED_ENV }} -p 127.0.0.1:${{ env.HOST_PORT }}:${{ env.APP_PORT }} ${IMAGE}"
+            # Same image, different entrypoint, no published port.
+            "docker rm -f ${{ env.WORKER_CONTAINER }} 2>/dev/null || true"
+            "docker run -d --name ${{ env.WORKER_CONTAINER }} --restart unless-stopped --platform linux/arm64 --network ${{ env.NETWORK }} --env-file ${{ env.MERGED_ENV }} ${IMAGE} node dist/worker.js"
+            # Fail the deploy on a container that starts and then dies, which a
+            # bare `docker run -d` reports as success.
+            "sleep 20"
+            "curl -fsS --max-time 10 http://127.0.0.1:${{ env.HOST_PORT }}/health"
+            "docker ps --filter name=${{ env.WORKER_CONTAINER }} --filter status=running --format '{{.Names}}' | grep -qx ${{ env.WORKER_CONTAINER }} || { echo 'worker is not running:'; docker logs --tail 40 ${{ env.WORKER_CONTAINER }}; exit 1; }"
+          )
+
+          # jq builds the JSON, so a quote inside any command cannot break it.
+          PARAMS=$(printf '%s\n' "${COMMANDS[@]}" | jq -R . | jq -sc '{commands: .}')
+
+          CMD_ID=$(aws ssm send-command \
+            --region "${{ env.AWS_REGION }}" \
+            --instance-ids "${{ env.INSTANCE_ID }}" \
+            --document-name AWS-RunShellScript \
+            --comment "deploy graphify ${TAG}" \
+            --timeout-seconds 900 \
+            --parameters "${PARAMS}" \
+            --query Command.CommandId --output text)
+
+          echo "command_id=$CMD_ID" >> "$GITHUB_OUTPUT"
+          echo "SSM command: $CMD_ID"
+
+      - name: Wait for the deploy
+        run: |
+          set -uo pipefail
+          STATUS=Pending
+          for i in $(seq 1 90); do
+            STATUS=$(aws ssm get-command-invocation \
+              --region "${{ env.AWS_REGION }}" \
+              --command-id "${{ steps.send.outputs.command_id }}" \
+              --instance-id "${{ env.INSTANCE_ID }}" \
+              --query Status --output text 2>/dev/null || echo Pending)
+            echo "status: $STATUS"
+            case "$STATUS" in Success|Failed|Cancelled|TimedOut) break ;; esac
+            sleep 10
+          done
+
+          aws ssm get-command-invocation \
+            --region "${{ env.AWS_REGION }}" \
+            --command-id "${{ steps.send.outputs.command_id }}" \
+            --instance-id "${{ env.INSTANCE_ID }}" \
+            --query '[StandardOutputContent,StandardErrorContent]' --output text
+
+          [ "$STATUS" = "Success" ] || { echo "::error::deploy $STATUS"; exit 1; }
