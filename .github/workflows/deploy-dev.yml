@@ -182,17 +182,19 @@ jobs:
             "set -euo pipefail"
             # DATABASE_URL and REDIS_URL come from the host file; the rest from SSM.
             # The host file is first so a stray copy in SSM cannot win.
-            "test -s ${{ env.SHARED_ENV }} || { echo 'missing ${{ env.SHARED_ENV }} - DATABASE_URL for graphify-postgres and REDIS_URL live there'; exit 1; }"
+            "test -s ${{ env.SHARED_ENV }} || { echo 'missing ${{ env.SHARED_ENV }} - DATABASE_URL for graphify_dev on forhu-dev-db and REDIS_URL live there'; exit 1; }"
             "cat ${{ env.SHARED_ENV }} > ${{ env.MERGED_ENV }}"
             "aws ssm get-parameter --name ${{ env.ENV_PARAM }} --with-decryption --region ${{ env.AWS_REGION }} --query Parameter.Value --output text >> ${{ env.MERGED_ENV }}"
             "chmod 600 ${{ env.MERGED_ENV }}"
-            "docker inspect -f '{{.State.Health.Status}}' graphify-postgres | grep -qx healthy || { echo 'graphify-postgres is not healthy'; exit 1; }"
             "aws ecr get-login-password --region ${{ env.AWS_REGION }} | docker login --username AWS --password-stdin ${REGISTRY}"
             "docker container prune -f || true"
             "docker image prune -af || true"
             "docker pull --platform linux/arm64 ${IMAGE}"
-            # The first migration turns on pgvector, which needs the owning
-            # superuser - graphify's own Postgres, not the shared one.
+            # The database is graphify_dev on forhu-dev-db (10.50.1.250), not a
+            # container here: pgvector was enabled there by forhu_admin, so the
+            # migration's own CREATE EXTENSION IF NOT EXISTS is a no-op the app role
+            # can run. This step is also the connectivity check - it fails loudly if
+            # the DB box is unreachable, which is why no separate guard is needed.
             "docker run --rm --platform linux/arm64 --network ${{ env.NETWORK }} --env-file ${{ env.MERGED_ENV }} --entrypoint npx ${IMAGE} prisma migrate deploy"
             "docker rm -f ${{ env.CONTAINER }} 2>/dev/null || true"
             "docker run -d --name ${{ env.CONTAINER }} --restart unless-stopped --platform linux/arm64 --network ${{ env.NETWORK }} --env-file ${{ env.MERGED_ENV }} -p 127.0.0.1:${{ env.HOST_PORT }}:${{ env.APP_PORT }} ${IMAGE}"
