@@ -197,8 +197,12 @@ jobs:
             "docker rm -f ${{ env.CONTAINER }} 2>/dev/null || true"
             "docker run -d --name ${{ env.CONTAINER }} --restart unless-stopped --platform linux/arm64 --network ${{ env.NETWORK }} --env-file ${{ env.MERGED_ENV }} -p 127.0.0.1:${{ env.HOST_PORT }}:${{ env.APP_PORT }} ${IMAGE}"
             # Same image, different entrypoint, no published port.
+            #
+            # --no-healthcheck: the image HEALTHCHECK wgets localhost:3005, which
+            # only the api serves. The worker consumes a queue and listens on
+            # nothing, so it would report "unhealthy" forever and hide a real fault.
             "docker rm -f ${{ env.WORKER_CONTAINER }} 2>/dev/null || true"
-            "docker run -d --name ${{ env.WORKER_CONTAINER }} --restart unless-stopped --platform linux/arm64 --network ${{ env.NETWORK }} --env-file ${{ env.MERGED_ENV }} ${IMAGE} node dist/worker.js"
+            "docker run -d --name ${{ env.WORKER_CONTAINER }} --restart unless-stopped --no-healthcheck --platform linux/arm64 --network ${{ env.NETWORK }} --env-file ${{ env.MERGED_ENV }} ${IMAGE} node dist/worker.js"
             # Fail the deploy on a container that starts and then dies, which a
             # bare `docker run -d` reports as success.
             "sleep 20"
