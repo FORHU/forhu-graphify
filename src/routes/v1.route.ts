@@ -1,5 +1,8 @@
 import express from "express";
 import GraphCtrl from "../controllers/graph.controller";
+import Joi from "joi";
+import evidenceMentions from "../services/evidence-mentions";
+import { caseParams, validate } from "../validation/graph.validation";
 import MetricsSvc, { alarmsFor } from "../services/metrics.service";
 import asyncHandler from "../utils/async-handler";
 
@@ -22,6 +25,13 @@ router.get(
 );
 
 router.get("/cases/:caseId/graph", asyncHandler(GraphCtrl.caseGraph));
+router.post("/cases/:caseId/evidence-mentions", asyncHandler(async (req, res) => {
+  const { caseId } = validate<{caseId: string}>(caseParams, req.params);
+  const { query, limit } = validate<{query: string; limit: number}>(Joi.object({
+    query: Joi.string().allow("").max(2000).default(""), limit: Joi.number().integer().min(1).max(250).default(40),
+  }), req.body ?? {});
+  res.json(await evidenceMentions(caseId, query, limit));
+}));
 router.get("/cases/:caseId/status", asyncHandler(GraphCtrl.status));
 router.post("/cases/:caseId/rebuild", asyncHandler(GraphCtrl.rebuild));
 router.get("/cases/:caseId/documents/:documentId/local-graph", asyncHandler(GraphCtrl.localGraph));
