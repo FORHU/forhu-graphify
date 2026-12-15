@@ -16,3 +16,4 @@ Thumbs.db
 
 # Hand-labelled eval pairs (case and document ids)
 eval/labels.json
+/plans/
