@@ -1,0 +1,294 @@
+name: Deploy Production
+
+# FORHU/forhu-graphify -> the ilovelawyer production host (ap-southeast-1).
+#
+# Deploys TWO containers from one image: graphify-api (dist/server.js, the
+# Dockerfile's CMD) and graphify-worker (dist/worker.js, which reads the
+# graphify-events queue). They share one env file; only the api publishes a
+# port, and only on 127.0.0.1.
+#
+# WHY THIS BOX
+#   graphify's database is the `graphify` database inside the ilovelawyer
+#   production RDS, which is private and admits exactly one security group --
+#   this host's. Running graphify anywhere else would mean widening the database
+#   to another box.
+#
+# BRANCHES
+#   Production tracks `production`, as dev tracks `main` -- the same convention
+#   ilovelawyer-api uses. Promotion is a merge from main into production, so
+#   production is always a subset of main.
+#
+#   A hotfix committed straight to `production` is silently reverted by the next
+#   promotion unless it is merged back into main. Merge it back the same day.
+#
+#   The trigger is a convention, not a control: `forhu-deploy` carries no `ref`
+#   condition in its trust policy, so any branch could still assume it from a
+#   dispatch. What holds the line is the deployment-branch rule on the
+#   `production` environment, which permits only this branch.
+#
+# BEFORE THE FIRST RUN
+#   1. Repository variable:
+#        AWS_DEV_DEPLOY_ROLE_ARN = arn:aws:iam::617163942417:role/forhu-deploy
+#   2. In the `production` environment, set:
+#        GRAPHIFY_API_KEY          must equal ilovelawyer-api's production value
+#        GRAPHIFY_CALLBACK_SECRET  must equal ilovelawyer-api's production value
+#        OPENAI_API_KEY            optional; without it graphify makes only the
+#                                  free links and skips entity extraction
+#   3. The SQS queues graphify-events and graphify-events-dlq must exist. They
+#      are in forhu-terraform-v2/ilovelawyer-prod/graphify-queues.tf -- unlike
+#      the dev pair, production queues are not self-service.
+#   4. DATABASE_URL is NOT set here. Terraform owns it, in SSM, and the box
+#      merges it in below. Setting it here would let a stale copy in this
+#      workflow point migrations at the wrong database.
+
+on:
+  push:
+    branches: [production]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or SHA to deploy"
+        required: false
+
+concurrency:
+  group: ilovelawyer-prod-graphify
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-southeast-1
+  ACCOUNT_ID: "617163942417"
+  INSTANCE_ID: i-0a9a91eafe89b59bb
+  ECR_REPOSITORY: forhu-graphify
+  CONTAINER: graphify-api
+  WORKER_CONTAINER: graphify-worker
+  # The brand's own network on this host. ilovelawyer-api reaches graphify at
+  # http://graphify-api:3005 on it; 4110 is for debugging from the host only and
+  # is bound to 127.0.0.1, so nothing is published to the internet. No Caddy
+  # vhost: graphify has no public hostname.
+  NETWORK: ilovelawyer-prod
+  HOST_PORT: "4110"
+  APP_PORT: "3005"
+  # Under /forhu-dev/ilovelawyer-prod-* because that is the only prefix this
+  # host's instance role may read.
+  ENV_PARAM: /forhu-dev/ilovelawyer-prod-graphify/env
+  DB_URL_PARAM: /forhu-dev/ilovelawyer-prod-graphify/database-url
+  MERGED_ENV: /opt/forhu-dev/forhu-graphify-prod.env
+
+jobs:
+  deploy:
+    name: Build and deploy (graphify production)
+    # Native arm64: the host is Graviton. An amd64 image pulls cleanly and then
+    # dies with "exec format error". Do not cross-build under QEMU.
+    runs-on: ubuntu-24.04-arm
+    environment: production
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.ref_name }}
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEV_DEPLOY_ROLE_ARN || 'arn:aws:iam::617163942417:role/forhu-deploy' }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Resolve image tag
+        id: tag
+        run: |
+          # prod- prefix so a production image can never be confused with a dev
+          # one in the same ECR repository -- deploy-dev.yml tags its builds dev-<sha>
+          # and both land in forhu-graphify.
+          echo "tag=prod-$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "registry=${{ env.ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com" >> "$GITHUB_OUTPUT"
+
+      - name: Login to Amazon ECR
+        run: |
+          aws ecr get-login-password --region "${{ env.AWS_REGION }}" \
+            | docker login --username AWS --password-stdin "${{ steps.tag.outputs.registry }}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          platforms: linux/arm64
+          provenance: false
+          tags: ${{ steps.tag.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.tag.outputs.tag }}
+
+      # Anything unset is omitted rather than written empty: an empty value looks
+      # configured and silently disables whatever reads it.
+      - name: Publish project env to Parameter Store
+        env:
+          GRAPHIFY_API_KEY: ${{ secrets.GRAPHIFY_API_KEY }}
+          GRAPHIFY_CALLBACK_SECRET: ${{ secrets.GRAPHIFY_CALLBACK_SECRET }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GRAPHIFY_LLM_MODEL: ${{ vars.GRAPHIFY_LLM_MODEL }}
+          GRAPHIFY_LLM_ENABLED: ${{ vars.GRAPHIFY_LLM_ENABLED }}
+          GRAPHIFY_BATCH_ENABLED: ${{ vars.GRAPHIFY_BATCH_ENABLED }}
+          JSON_BODY_LIMIT: ${{ vars.JSON_BODY_LIMIT }}
+          LOG_LEVEL: ${{ vars.LOG_LEVEL }}
+          LOG_RETENTION_DAYS: ${{ vars.LOG_RETENTION_DAYS }}
+          REDIS_DB_INDEX: ${{ vars.REDIS_DB_INDEX }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          # src/server.ts throws when these are missing under NODE_ENV=production,
+          # so the container would crash-loop. Fail here instead, where the reason
+          # is visible.
+          if [ -z "${GRAPHIFY_API_KEY:-}" ] || [ -z "${GRAPHIFY_CALLBACK_SECRET:-}" ]; then
+            echo "::error::GRAPHIFY_API_KEY and GRAPHIFY_CALLBACK_SECRET must both be set in the production environment, and must equal ilovelawyer-api's production values of the same names."
+            exit 1
+          fi
+
+          printf 'NODE_ENV=production\n'            > env.tmp
+          printf 'PORT=%s\n' '${{ env.APP_PORT }}' >> env.tmp
+          printf 'AWS_REGION=%s\n' '${{ env.AWS_REGION }}' >> env.tmp
+
+          # Container name on the ilovelawyer-prod network, not a public
+          # hostname: the worker reads documents back through the API's internal
+          # routes, which never leave the host.
+          printf 'ILOVELAWYER_API_URL=http://ilovelawyer-api:3001\n' >> env.tmp
+
+          # No dev- prefix: these ARE the production queues.
+          # GRAPHIFY_EVENTS_DLQ_URL is left unset on purpose -- config.ts defaults
+          # it to this URL + "-dlq", which is the real dead-letter queue.
+          Q=https://sqs.${{ env.AWS_REGION }}.amazonaws.com/${{ env.ACCOUNT_ID }}
+          printf 'GRAPHIFY_EVENTS_QUEUE_URL=%s/graphify-events\n' "$Q" >> env.tmp
+
+          # The brand's own Redis container on this host, same as ilovelawyer-api
+          # uses. A separate logical database so a FLUSHDB on either cannot take
+          # the other out; index 9 matches the dev convention.
+          printf 'REDIS_URL=redis://redis:6379/%s\n' "${REDIS_DB_INDEX:-9}" >> env.tmp
+
+          # No AWS_SQS_ENDPOINT: that is LocalStack, for local dev only.
+          # No AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY: the host's instance role
+          # already grants SQS. An empty pair makes the SDK skip its provider
+          # chain and fail with "Resolved credential object is not valid".
+
+          # Written only when set. `add` returns 0 on purpose: under `set -e` a
+          # bare `[ -n "$x" ] && printf ...` aborts the step on the first empty.
+          add() { [ -n "${2:-}" ] && printf '%s=%s\n' "$1" "$2" >> env.tmp; return 0; }
+
+          add GRAPHIFY_API_KEY         "${GRAPHIFY_API_KEY:-}"
+          add GRAPHIFY_CALLBACK_SECRET "${GRAPHIFY_CALLBACK_SECRET:-}"
+          add OPENAI_API_KEY           "${OPENAI_API_KEY:-}"
+          add GRAPHIFY_LLM_MODEL       "${GRAPHIFY_LLM_MODEL:-}"
+          add GRAPHIFY_LLM_ENABLED     "${GRAPHIFY_LLM_ENABLED:-}"
+          add GRAPHIFY_BATCH_ENABLED   "${GRAPHIFY_BATCH_ENABLED:-}"
+          add JSON_BODY_LIMIT          "${JSON_BODY_LIMIT:-}"
+          add LOG_LEVEL                "${LOG_LEVEL:-}"
+          add LOG_RETENTION_DAYS       "${LOG_RETENTION_DAYS:-}"
+
+          aws ssm put-parameter \
+            --name "${{ env.ENV_PARAM }}" \
+            --type SecureString --overwrite \
+            --value "file://env.tmp" \
+            --region "${{ env.AWS_REGION }}" > /dev/null
+          rm -f env.tmp
+
+      - name: Deploy via SSM
+        id: send
+        env:
+          REGISTRY: ${{ steps.tag.outputs.registry }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          IMAGE="${REGISTRY}/${{ env.ECR_REPOSITORY }}:${TAG}"
+
+          COMMANDS=(
+            "set -euo pipefail"
+            "umask 077"
+            # DATABASE_URL comes from the parameter Terraform owns; everything
+            # else from the workflow's parameter. The database one is written
+            # first so a stale copy in the other cannot win.
+            "DB=\$(aws ssm get-parameter --name ${{ env.DB_URL_PARAM }} --with-decryption --region ${{ env.AWS_REGION }} --query Parameter.Value --output text)"
+            "test -n \"\$DB\" || { echo 'missing ${{ env.DB_URL_PARAM }}'; exit 1; }"
+            "printf 'DATABASE_URL=%s\\n' \"\$DB\" > ${{ env.MERGED_ENV }}"
+            "aws ssm get-parameter --name ${{ env.ENV_PARAM }} --with-decryption --region ${{ env.AWS_REGION }} --query Parameter.Value --output text >> ${{ env.MERGED_ENV }}"
+            "chmod 600 ${{ env.MERGED_ENV }}"
+            "aws ecr get-login-password --region ${{ env.AWS_REGION }} | docker login --username AWS --password-stdin ${REGISTRY}"
+            # No `docker image prune -af` here, unlike dev: this host also runs
+            # ilovelawyer production, and pruning every unreferenced image makes
+            # the next ilovelawyer rollback a fresh pull instead of a local start.
+            "docker container prune -f || true"
+            "docker pull --platform linux/arm64 ${IMAGE}"
+            # Also the connectivity check: it fails loudly if the RDS is
+            # unreachable, so no separate guard is needed. pgvector is already
+            # installed in the graphify database by Terraform, so the migration's
+            # CREATE EXTENSION IF NOT EXISTS is a no-op the app role can run.
+            "docker run --rm --platform linux/arm64 --network ${{ env.NETWORK }} --env-file ${{ env.MERGED_ENV }} --entrypoint npx ${IMAGE} prisma migrate deploy"
+            "docker rm -f ${{ env.CONTAINER }} 2>/dev/null || true"
+            "docker run -d --name ${{ env.CONTAINER }} --restart unless-stopped --platform linux/arm64 --network ${{ env.NETWORK }} --env-file ${{ env.MERGED_ENV }} -p 127.0.0.1:${{ env.HOST_PORT }}:${{ env.APP_PORT }} ${IMAGE}"
+            # Same image, different command, no published port.
+            #
+            # --no-healthcheck: the image HEALTHCHECK wgets localhost:3005, which
+            # only the api serves. The worker consumes a queue and listens on
+            # nothing, so it would report "unhealthy" forever and hide a real fault.
+            "docker rm -f ${{ env.WORKER_CONTAINER }} 2>/dev/null || true"
+            "docker run -d --name ${{ env.WORKER_CONTAINER }} --restart unless-stopped --no-healthcheck --platform linux/arm64 --network ${{ env.NETWORK }} --env-file ${{ env.MERGED_ENV }} ${IMAGE} node dist/worker.js"
+            # Fail the deploy on a container that starts and then dies, which a
+            # bare `docker run -d` reports as success.
+            "sleep 20"
+            "curl -fsS --max-time 10 http://127.0.0.1:${{ env.HOST_PORT }}/health"
+            "docker ps --filter name=${{ env.WORKER_CONTAINER }} --filter status=running --format '{{.Names}}' | grep -qx ${{ env.WORKER_CONTAINER }} || { echo 'worker is not running:'; docker logs --tail 40 ${{ env.WORKER_CONTAINER }}; exit 1; }"
+            # A missing queue does NOT stop the worker -- it retries forever and the
+            # deploy looks clean while nothing is ever processed. The queues come from
+            # forhu-terraform-v2/ilovelawyer-prod/graphify-queues.tf; apply that first.
+            # Checked in the worker's own log because the deploy role has no SQS
+            # permission to ask SQS directly.
+            "docker logs --tail 60 ${{ env.WORKER_CONTAINER }} 2>&1 | grep -q NonExistentQueue && { echo 'the graphify-events queue does not exist; apply forhu-terraform-v2/ilovelawyer-prod'; exit 1; } || true"
+            # This box is a t4g.small shared with all of ilovelawyer production.
+            # Print what is left so a deploy that survives on swap is visible in
+            # the log rather than discovered as a slow API next week.
+            "free -m | head -2"
+            "curl -fsS --max-time 10 http://127.0.0.1:4034/api/health >/dev/null && echo 'ilovelawyer-api still healthy' || { echo 'ilovelawyer-api is NOT healthy after the graphify rollout'; exit 1; }"
+          )
+
+          # jq builds the JSON, so a quote inside any command cannot break it.
+          PARAMS=$(printf '%s\n' "${COMMANDS[@]}" | jq -R . | jq -sc '{commands: .}')
+
+          CMD_ID=$(aws ssm send-command \
+            --region "${{ env.AWS_REGION }}" \
+            --instance-ids "${{ env.INSTANCE_ID }}" \
+            --document-name AWS-RunShellScript \
+            --comment "deploy graphify production ${TAG}" \
+            --timeout-seconds 900 \
+            --parameters "${PARAMS}" \
+            --query Command.CommandId --output text)
+
+          echo "command_id=$CMD_ID" >> "$GITHUB_OUTPUT"
+          echo "SSM command: $CMD_ID"
+
+      - name: Wait for the deploy
+        run: |
+          set -uo pipefail
+          STATUS=Pending
+          for i in $(seq 1 90); do
+            STATUS=$(aws ssm get-command-invocation \
+              --region "${{ env.AWS_REGION }}" \
+              --command-id "${{ steps.send.outputs.command_id }}" \
+              --instance-id "${{ env.INSTANCE_ID }}" \
+              --query Status --output text 2>/dev/null || echo Pending)
+            echo "status: $STATUS"
+            case "$STATUS" in Success|Failed|Cancelled|TimedOut) break ;; esac
+            sleep 10
+          done
+
+          aws ssm get-command-invocation \
+            --region "${{ env.AWS_REGION }}" \
+            --command-id "${{ steps.send.outputs.command_id }}" \
+            --instance-id "${{ env.INSTANCE_ID }}" \
+            --query '[StandardOutputContent,StandardErrorContent]' --output text
+
+          [ "$STATUS" = "Success" ] || { echo "::error::deploy $STATUS"; exit 1; }
