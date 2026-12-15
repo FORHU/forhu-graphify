@@ -39,6 +39,7 @@ export interface SerializedGraph {
     attributes: {
       name: string;
       mimeType: string | null;
+      extractionRevision: string | null;
       degree: number;
       community: string | null;
       pageRank: number;
@@ -89,6 +90,7 @@ export function toSerializedGraph(caseId: string, nodes: NodeRow[], allEdges: Ed
       attributes: {
         name: n.name,
         mimeType: n.mimeType,
+        extractionRevision: n.extractionRevision ?? null,
         degree: degree.get(n.id)?.size ?? 0,
         community: n.communityId && listed.has(n.communityId) ? n.communityId : null,
         pageRank: n.pageRank ?? 0,
