@@ -5,6 +5,7 @@ import GraphifyEventsQueue from "./queues/graphify-events.queue";
 import CaseRebuildQueue from "./queues/case-rebuild.queue";
 import BatchExtractQueue from "./queues/batch-extract.queue";
 import MetricsMonitor from "./queues/metrics-monitor";
+import UsageReportQueue from "./queues/usage-report.queue";
 import logger from "./utils/logger";
 
 // The event consumer, in its own process (as ilovelawyer-api's extraction-worker.ts), so building
@@ -23,6 +24,7 @@ async function start() {
   GraphifyEventsQueue.start();
   CaseRebuildQueue.start();
   BatchExtractQueue.start();
+  UsageReportQueue.start();
   MetricsMonitor.start();
   // Without OPENAI_API_KEY (or with GRAPHIFY_LLM_ENABLED=false) only the free links are made.
   logger.info("Graphify worker started", { entityExtraction: GRAPHIFY_LLM_ENABLED, backfillBatches: GRAPHIFY_BATCH_ENABLED, model: GRAPHIFY_LLM_MODEL });
@@ -31,7 +33,7 @@ async function start() {
     logger.info("Graphify worker shutting down", { signal });
     setTimeout(() => process.exit(1), SHUTDOWN_TIMEOUT_MS).unref();
     MetricsMonitor.stop();
-    await Promise.all([GraphifyEventsQueue.stop(), CaseRebuildQueue.stop(), BatchExtractQueue.stop()]);
+    await Promise.all([GraphifyEventsQueue.stop(), CaseRebuildQueue.stop(), BatchExtractQueue.stop(), UsageReportQueue.stop()]);
     await prisma.$disconnect().catch(() => {});
     await disconnectRedis();
     process.exit(0);

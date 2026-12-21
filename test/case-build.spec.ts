@@ -9,6 +9,7 @@ import GraphDocumentRepo from "../src/repositories/graph-document.repository";
 import CaseBuildSvc from "../src/services/case-build.service";
 import CommunityLabelSvc, { cleanLabel, labelPrompt } from "../src/services/community-label.service";
 import { restoreAll, stub } from "./support/stub";
+import { stubUsageReports } from "./support/usage";
 
 const usage = { model: "gpt-5.6-luna", calls: 1, inputTokens: 300, outputTokens: 20, cachedInputTokens: 0 };
 const edge = (id: string, s: string, t: string) => ({ id, sourceDocId: s, targetDocId: t, kind: "SHARES_ENTITY" as const, weight: 0.9, confidence: 0.9, provenance: "EXTRACTED", reason: "r", evidence: [] });
@@ -36,7 +37,8 @@ function stubBuild(labelable = true, lastFingerprint: string | null = null) {
     ],
   }));
   const notified = stub(ApiClient, "graphUpdated", async () => undefined);
-  return { locked, unlocked, started, finished, saved, notified };
+  const reports = stubUsageReports();
+  return { locked, unlocked, started, finished, saved, notified, reports };
 }
 
 describe("case build", () => {
@@ -55,6 +57,20 @@ describe("case build", () => {
     expect(s.finished.calls[0].slice(0, 2)).to.deep.equal(["build1", "SUCCEEDED"]);
     expect(s.notified.calls[0][2]).to.include({ purpose: "clusters", inputTokens: 300 });
     expect(s.unlocked.calls).to.have.length(1);
+  });
+
+  it("sends the naming tokens with an id, and still reports them when the build fails to save", async () => {
+    const s = stubBuild();
+    stub(Llm, "structured", async () => ({ parsed: { labels: [{ group: 0, label: "Deposit" }] }, usage }));
+    stub(CommunityRepo, "saveBuild", async () => {
+      throw new Error("database down");
+    });
+    let failed = false;
+    await CaseBuildSvc.rebuild("c1").catch(() => (failed = true));
+    expect(failed).to.equal(true);
+    expect(s.finished.calls[0].slice(0, 2)).to.deep.equal(["build1", "FAILED"]);
+    expect(s.reports.created.calls[0][2]).to.include({ purpose: "clusters", inputTokens: 300 });
+    expect(s.notified.calls[0][3]).to.equal("u1");
   });
 
   it("doesn't send a group to luna unless luna may read all of its documents", async () => {

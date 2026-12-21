@@ -140,8 +140,8 @@ export function extractionBatches(chunks: Chunk[], maxChars = MAX_EXTRACT_CHARS)
 
 /** Phase 2's one paid step: luna reads the document's chunks in batches and lists what they name. */
 export default class EntityExtractSvc {
-  static async extract(fileName: string, chunks: Chunk[]): Promise<{ mentions: ExtractedMention[]; usage: LlmUsage }> {
-    const usage = emptyUsage();
+  /** `usage` collects each call's tokens as it returns (pass your own to keep them if a later call fails). */
+  static async extract(fileName: string, chunks: Chunk[], usage: LlmUsage = emptyUsage()): Promise<{ mentions: ExtractedMention[]; usage: LlmUsage }> {
     const mentions: ExtractedMention[] = [];
     for (const batch of batchChunks(chunks)) {
       const result = await Llm.structured(extractionCall(fileName, batch));

@@ -1,8 +1,9 @@
 import { GRAPHIFY_EVENTS_DLQ_URL, GRAPHIFY_EVENTS_QUEUE_URL } from "../config";
-import { ALARM_QUEUE_BACKLOG, ALARM_REBUILD_FAILURES_PER_HOUR, ALARM_SLOW_REBUILD_MS, BATCH_OVERDUE_MS, REBUILD_OVERDUE_MS } from "../constants/thresholds.constants";
+import { ALARM_QUEUE_BACKLOG, ALARM_REBUILD_FAILURES_PER_HOUR, ALARM_SLOW_REBUILD_MS, ALARM_USAGE_UNSENT_MS, BATCH_OVERDUE_MS, REBUILD_OVERDUE_MS } from "../constants/thresholds.constants";
 import prisma from "../lib/prisma";
 import { rebuildSchedule } from "../lib/redis";
 import { queueDepth } from "../lib/sqs";
+import UsageReportRepo from "../repositories/usage-report.repository";
 
 /** A point-in-time view of graphify's health: what is waiting, how rebuilds are doing, how the backfill stands. */
 export interface GraphifyMetrics {
@@ -19,10 +20,12 @@ export interface GraphifyMetrics {
   };
   backfill: { pending: number; submitted: number; failed: number; openBatches: number; oldestOpenBatchMs: number | null };
   graph: { cases: number; documents: number; links: number; entities: number };
+  /** luna's spend not yet in the API's LlmUsage ledger (UsageReport rows the API hasn't acknowledged). */
+  usage: { unsent: number; oldestUnsentMs: number | null };
 }
 
 export interface Alarm {
-  code: "SQS_UNREADABLE" | "DEAD_LETTERS" | "QUEUE_BACKLOG" | "REBUILDS_OVERDUE" | "REBUILDS_FAILING" | "SLOW_REBUILDS" | "BACKFILL_FAILED" | "BATCH_OVERDUE";
+  code: "SQS_UNREADABLE" | "DEAD_LETTERS" | "QUEUE_BACKLOG" | "REBUILDS_OVERDUE" | "REBUILDS_FAILING" | "SLOW_REBUILDS" | "BACKFILL_FAILED" | "BATCH_OVERDUE" | "USAGE_UNSENT";
   message: string;
 }
 
@@ -43,6 +46,9 @@ export function alarmsFor(m: GraphifyMetrics): Alarm[] {
   if ((m.rebuilds.last24h.p95Ms ?? 0) > ALARM_SLOW_REBUILD_MS) alarms.push({ code: "SLOW_REBUILDS", message: `Case rebuilds take ${Math.round(m.rebuilds.last24h.p95Ms! / 1000)} s at the 95th percentile` });
   if (m.backfill.failed) alarms.push({ code: "BACKFILL_FAILED", message: `${m.backfill.failed} backfill document(s) failed 3 times; run npm run backfill:status` });
   if ((m.backfill.oldestOpenBatchMs ?? 0) > BATCH_OVERDUE_MS) alarms.push({ code: "BATCH_OVERDUE", message: "An OpenAI batch has been open for over 25 hours" });
+  if ((m.usage.oldestUnsentMs ?? 0) > ALARM_USAGE_UNSENT_MS) {
+    alarms.push({ code: "USAGE_UNSENT", message: `${m.usage.unsent} LLM usage report(s) not in the API's LlmUsage ledger, the oldest for over an hour` });
+  }
   return alarms;
 }
 
@@ -50,7 +56,7 @@ export default class MetricsSvc {
   static async snapshot(now = new Date()): Promise<GraphifyMetrics> {
     const dayAgo = new Date(now.getTime() - 24 * 3600_000);
     const hourAgo = new Date(now.getTime() - 3600_000);
-    const [events, deadLetters, schedule, builds, failedLastHour, items, openBatches, cases, documents, links, entities] = await Promise.all([
+    const [events, deadLetters, schedule, builds, failedLastHour, items, openBatches, cases, documents, links, entities, unsentUsage] = await Promise.all([
       queueDepth(GRAPHIFY_EVENTS_QUEUE_URL),
       queueDepth(GRAPHIFY_EVENTS_DLQ_URL),
       rebuildSchedule.counts(REBUILD_OVERDUE_MS).catch(() => null),
@@ -62,6 +68,7 @@ export default class MetricsSvc {
       prisma.graphDocument.count(),
       prisma.documentEdge.count({ where: { hiddenByClient: false } }),
       prisma.entity.count(),
+      UsageReportRepo.unsentSummary(),
     ]);
     const durations = builds.filter((b) => b.finishedAt).map((b) => b.finishedAt!.getTime() - b.startedAt.getTime()).sort((a, b) => a - b);
     const byStatus = Object.fromEntries(items.map((i) => [i.status, i._count._all]));
@@ -88,6 +95,7 @@ export default class MetricsSvc {
         oldestOpenBatchMs: openBatches.length ? now.getTime() - openBatches[0].submittedAt.getTime() : null,
       },
       graph: { cases, documents, links, entities },
+      usage: { unsent: unsentUsage.count, oldestUnsentMs: unsentUsage.oldest ? now.getTime() - unsentUsage.oldest.getTime() : null },
     };
   }
 }

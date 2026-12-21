@@ -13,6 +13,7 @@ const healthy = (): GraphifyMetrics => ({
   rebuilds: { due: 1, overdue: 0, last24h: { count: 10, failed: 0, p50Ms: 800, p95Ms: 3000, maxMs: 4000 }, failedLastHour: 0 },
   backfill: { pending: 0, submitted: 0, failed: 0, openBatches: 0, oldestOpenBatchMs: null },
   graph: { cases: 9, documents: 29, links: 11, entities: 30 },
+  usage: { unsent: 0, oldestUnsentMs: null },
 });
 
 describe("metrics and alarms", () => {
@@ -36,6 +37,14 @@ describe("metrics and alarms", () => {
     const m = healthy();
     m.queue = { waiting: null, inFlight: null, deadLetters: null };
     expect(alarmsFor(m).map((a) => a.code)).to.deep.equal(["SQS_UNREADABLE"]);
+  });
+
+  it("alarms when LLM usage has waited over an hour to reach the API's ledger, not before", () => {
+    const m = healthy();
+    m.usage = { unsent: 3, oldestUnsentMs: 30 * 60_000 };
+    expect(alarmsFor(m)).to.deep.equal([]);
+    m.usage = { unsent: 3, oldestUnsentMs: 61 * 60_000 };
+    expect(alarmsFor(m).map((a) => a.code)).to.deep.equal(["USAGE_UNSENT"]);
   });
 
   it("takes percentiles by nearest rank", () => {
