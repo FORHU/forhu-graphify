@@ -11,6 +11,7 @@ import { DocumentResult, batchLine, collectResults, customId, isComplete } from 
 import { Chunk, ExtractedMention, checkMentions, extractionBatches, extractionCall } from "./entity-extract.service";
 import EntityLinkSvc from "./entity-link.service";
 import EntityResolveSvc, { newKeysOf } from "./entity-resolve.service";
+import UsageLedger, { SavedSpend } from "./usage-ledger.service";
 import IngestSvc, { revisionOf } from "./ingest.service";
 
 /** Why a queued document is not read after all. Short codes only: notes never hold document text. */
@@ -117,14 +118,23 @@ export default class BatchExtractSvc {
       }
     }
 
+    // Every case's spend is saved before any relinking, so a failure part way through loses none of it.
+    const saved = new Map<string, { spend: SavedSpend; usage: LlmUsage }[]>();
+    for (const [caseId, entry] of cases) {
+      const spends: { spend: SavedSpend; usage: LlmUsage }[] = [];
+      for (const usage of [{ ...entry.batchUsage, purpose: "entities" as const }, { ...entry.resolveUsage, purpose: "entities" as const }]) {
+        if (usage.calls) spends.push({ spend: await UsageLedger.record(caseId, undefined, usage), usage });
+      }
+      saved.set(caseId, spends);
+    }
     for (const [caseId, entry] of cases) {
       if (entry.read) {
         await EntityLinkSvc.relinkCase(caseId);
         await CaseRebuildQueue.schedule(caseId);
       }
-      if (entry.batchUsage.calls) await IngestSvc.notify(caseId, undefined, { ...entry.batchUsage, purpose: "entities" });
-      if (entry.resolveUsage.calls) await IngestSvc.notify(caseId, undefined, { ...entry.resolveUsage, purpose: "entities" });
-      if (entry.read && !entry.batchUsage.calls && !entry.resolveUsage.calls) await IngestSvc.notify(caseId, undefined);
+      const spends = saved.get(caseId) ?? [];
+      for (const { spend, usage } of spends) await UsageLedger.send(spend, caseId, undefined, usage);
+      if (entry.read && !spends.length) await IngestSvc.notify(caseId, undefined);
     }
 
     // The files hold client text: removed from OpenAI once read.

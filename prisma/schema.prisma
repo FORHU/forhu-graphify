@@ -272,3 +272,35 @@ model ProcessedEvent {
   type        String
   processedAt DateTime @default(now())
 }
+
+/// One spend of luna's tokens, saved before it is sent to ilovelawyer-api's LlmUsage ledger in the signed
+/// callback, so a failed callback or a failure after the calls never loses it. The worker sends unsent rows
+/// again every minute. Ids and token counts only, never document text, so a deleted document or case leaves
+/// nothing read from it here; its spend is still real and still reported.
+model UsageReport {
+  /// Sent as `usageId`, so the API can tell a resent report from a new one.
+  id                String    @id @default(uuid())
+  caseId            String
+  documentId        String?
+  /// The case's tenant code, sent so the API can file the spend under that tenant (its LlmUsage.tenantId).
+  /// Null when the case has no tenant.
+  tenantCode        String?
+  /// "entities" (reading a document) or "clusters" (naming a case's groups): the API's graphifyEntities / graphifyClusters.
+  purpose           String
+  /// Spent through the OpenAI Batch API, billed at half price.
+  batch             Boolean   @default(false)
+  model             String
+  calls             Int
+  inputTokens       Int
+  outputTokens      Int
+  cachedInputTokens Int       @default(0)
+  attempts          Int       @default(0)
+  /// A short reason for the last failed send (an HTTP status or an error name), never document text.
+  lastError         String?
+  createdAt         DateTime  @default(now())
+  nextAttemptAt     DateTime  @default(now())
+  sentAt            DateTime?
+
+  @@index([sentAt, nextAttemptAt])
+  @@index([caseId])
+}

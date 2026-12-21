@@ -18,7 +18,7 @@ page and a quote checked against the text. Spellings are merged per case (exact 
 close calls), and the case's SHARES_ENTITY, REFERENCES and SAME_EVENT links are rebuilt from them. SAME_THREAD
 comes from email subjects, without an LLM. luna reads a document only while its owner lets the AI read their case
 (the API's `aiAllowed`); withdrawing that removes the document's mentions. Token usage goes back to the API's
-LlmUsage in the signed callback.
+LlmUsage in the signed callback (see [LLM usage](#llm-usage)).
 
 Phase 3 (groups and the graph view): 20 seconds after a case's last change (`graphify:rebuild-due` in Redis,
 one rebuild per case at a time), the worker runs Louvain over the case's links to find groups of documents and
@@ -42,9 +42,28 @@ backfill row go with it; the entities it shared keep only the spellings other do
 store their key); its group's label is cleared and named again at the next rebuild. A case's groups go with the case.
 `npm run test:db` checks this against a real database, searching every table for a marker word after each deletion.
 Every 5 minutes the worker logs a "Graphify metrics" line and checks the alarms (dead letters, queue backlog, overdue,
-failing or slow rebuilds, failed backfill, an OpenAI batch open over 25 hours, SQS unreadable). An alarm logs at error
+failing or slow rebuilds, failed backfill, an OpenAI batch open over 25 hours, SQS unreadable, LLM usage the API
+hasn't recorded for over an hour). An alarm logs at error
 level as `Graphify alarm: <CODE>` when it starts and hourly while it lasts, so a log-based alert can page on it.
 `GET /v1/metrics` serves the same numbers. Cost per case is in the API: `npm run graphify:cost -- --budget 0.50`.
+
+## LLM usage
+
+Every luna call a graph makes is billed, so every one ends up in ilovelawyer-api's LlmUsage ledger, under
+`graphifyEntities` (reading a document: extraction and name tie-breaks, direct or `batch: true`) or `graphifyClusters`
+(naming a case's groups). The API attributes each row to the case's owner and organisation, and the admin's LLM Usage
+page shows it with the rest.
+
+- A spend is saved in graphify's `UsageReport` table first (ids, the tenant code and token counts only, no text),
+  then sent in the signed `graph.updated` callback with `usageId`, the report's id, which stays the same on every
+  resend, and `tenantCode`, the case's tenant (left out when the case has none). The API needs its own change to use
+  them: skip a `usageId` it has already recorded, and file the row under that tenant's `LlmUsage.tenantId`.
+- A callback that fails (API down, timeout, any non-2xx including 404) leaves the report unsent. Every minute one
+  worker (a Redis lock) sends the due ones again, waiting 1, 2, 4... minutes between tries, at most an hour.
+- Tokens spent before a failure are reported too: a document whose entities fail to save, a build that fails after
+  luna named its groups, a backfill batch whose relinking fails.
+- `GET /v1/metrics` shows `usage.unsent` and `usage.oldestUnsentMs`; the `USAGE_UNSENT` alarm fires when a report has
+  waited over an hour. Sent reports are kept 30 days for checking against the ledger, then removed.
 
 ## Run locally
 
@@ -212,6 +231,7 @@ npm run load-test -- --documents 100   # stop your own dev:worker first; uses it
 | Only free links, no shared names or references | No `OPENAI_API_KEY`, `GRAPHIFY_LLM_ENABLED=false`, or the client hasn't allowed the AI to read the case | Set the key, or allow AI on the case |
 | Images join the graph but never link | The API reads images with OCR (AWS Textract), which may not be set up on your machine | Expected locally; use PDF, Word or text files to test links |
 | `EPERM` during `npm install` or `prisma generate` (Windows) | `dev` / `dev:worker` hold Prisma's engine file | Stop both, run the command, start them again |
+| Alarm `USAGE_UNSENT` | The API isn't accepting graphify's callback (down, wrong `ILOVELAWYER_API_URL`, or a different `GRAPHIFY_CALLBACK_SECRET`) | Check the worker log for `callback to the API failed`, fix the setting; the waiting reports are sent within a minute |
 | Messages land in `graphify-events-dlq` | An event failed 5 times | Check the worker log for the error (the `/v1/metrics` alarm `DEAD_LETTERS` fires too), fix it, then re-send with the API's `npm run graphify:backfill -- --case <caseId>` |
 
 ### Useful API-side scripts

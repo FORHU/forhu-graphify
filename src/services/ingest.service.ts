@@ -1,7 +1,7 @@
 import ApiClient, { ApiDocument } from "../lib/api-client";
 import { GRAPHIFY_BATCH_ENABLED, GRAPHIFY_LLM_ENABLED } from "../config";
 import { CHUNK_PAGE_SIZE, MAX_EXTRACT_CHARS, MAX_TEXT_CHARS, NEAREST_CANDIDATES } from "../constants/thresholds.constants";
-import { LlmUsage, addUsage } from "../lib/llm";
+import { LlmUsage, emptyUsage } from "../lib/llm";
 import EdgeRepo from "../repositories/edge.repository";
 import EntityRepo from "../repositories/entity.repository";
 import GraphDocumentRepo from "../repositories/graph-document.repository";
@@ -15,6 +15,7 @@ import EntityLinkSvc from "./entity-link.service";
 import CaseRebuildQueue from "../queues/case-rebuild.queue";
 import EntityResolveSvc, { newKeysOf } from "./entity-resolve.service";
 import { Candidate, FREE_KINDS, computeFreeLinks } from "./free-links";
+import UsageLedger from "./usage-ledger.service";
 
 export type IngestOutcome = "duplicate-event" | "linked" | "unchanged" | "removed" | "archived" | "ignored" | "case-removed";
 
@@ -106,7 +107,16 @@ export default class IngestSvc {
     // their free links are made now, their entity links when the batch comes back.
     const queued = mustExtract && options.backfill === true && GRAPHIFY_BATCH_ENABLED;
     if (queued) await BatchRepo.enqueue(documentId, apiDoc.caseId, revision);
-    else if (mustExtract) usage = { ...(await IngestSvc.extractEntities(apiDoc, chunks)), purpose: "entities" };
+    else if (mustExtract) {
+      usage = { ...emptyUsage(), purpose: "entities" };
+      try {
+        await IngestSvc.extractEntities(apiDoc, chunks, usage);
+      } catch (err) {
+        // Calls made before the failure are billed all the same, and the retried event reads the document again.
+        if (usage.calls) await UsageLedger.report(apiDoc.caseId, documentId, usage, apiDoc.tenantCode);
+        throw err;
+      }
+    }
     else if (mustClear) {
       await EntityRepo.deleteDocumentMentions(documentId);
       await GraphDocumentRepo.clearGroupLabel(documentId);
@@ -119,19 +129,19 @@ export default class IngestSvc {
     logger.info("Graphify: document linked", {
       documentId, caseId: apiDoc.caseId, freeLinks: links.length, entityLinks, llmCalls: usage?.calls ?? 0, queuedForBatch: queued,
     });
-    await IngestSvc.notify(apiDoc.caseId, documentId, usage);
+    await IngestSvc.notify(apiDoc.caseId, documentId, usage, apiDoc.tenantCode);
     return "linked";
   }
 
-  /** Extract with luna, resolve against the case's entities (luna again only for close calls), save the mentions. */
-  private static async extractEntities(apiDoc: ApiDocument, chunks: Chunk[]): Promise<LlmUsage> {
-    const { mentions, usage } = await EntityExtractSvc.extract(apiDoc.name, limitChunks(chunks, MAX_EXTRACT_CHARS));
+  /** Extract with luna, resolve against the case's entities (luna again only for close calls), save the mentions.
+   * Every call's tokens are added to `usage` as it returns, so a failure part way keeps what was already spent. */
+  private static async extractEntities(apiDoc: ApiDocument, chunks: Chunk[], usage: LlmUsage): Promise<void> {
+    const { mentions } = await EntityExtractSvc.extract(apiDoc.name, limitChunks(chunks, MAX_EXTRACT_CHARS), usage);
     const keys = newKeysOf(mentions);
     const known = await EntityRepo.listForCase(apiDoc.caseId);
-    const resolved = await EntityResolveSvc.resolve(keys, known);
+    const resolved = await EntityResolveSvc.resolve(keys, known, usage);
     await EntityRepo.saveDocumentMentions(apiDoc.caseId, apiDoc.id, mentions, keys, resolved.decisions);
     await GraphDocumentRepo.setEntitiesRevision(apiDoc.id, revisionOf(apiDoc));
-    return addUsage(usage, resolved.usage);
   }
 
   private static async freeLinksFor(apiDoc: ApiDocument, contentHash: string | null, simhash: bigint | null, threadKey: string | null) {
@@ -164,14 +174,13 @@ export default class IngestSvc {
     return chunks;
   }
 
-  /** Best effort: a failed callback only delays the client's view until its next fetch. It also carries luna's
-   * token counts for the API's LlmUsage, which are lost with it, so the counts are logged (numbers only). */
-  static async notify(caseId: string, documentId: string | undefined, usage?: LlmUsage): Promise<void> {
-    await ApiClient.graphUpdated(caseId, documentId, usage?.calls ? usage : undefined).catch((err) => {
-      logger.warn("Graphify: callback to the API failed", {
-        err, caseId, documentId,
-        ...(usage?.calls ? { lostUsage: { model: usage.model, calls: usage.calls, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens } } : {}),
-      });
-    });
+  /** Best effort: a failed callback only delays the client's view until its next fetch. When it carries luna's
+   * token counts for the API's LlmUsage, they are saved first (UsageLedger) and sent again until the API has them. */
+  static async notify(caseId: string, documentId: string | undefined, usage?: LlmUsage, tenantCode?: string | null): Promise<void> {
+    if (usage?.calls) {
+      await UsageLedger.report(caseId, documentId, usage, tenantCode);
+      return;
+    }
+    await ApiClient.graphUpdated(caseId, documentId).catch((err) => logger.warn("Graphify: callback to the API failed", { err, caseId, documentId }));
   }
 }
