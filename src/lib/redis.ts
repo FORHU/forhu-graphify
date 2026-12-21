@@ -92,3 +92,17 @@ export const batchLock = {
     if (client.isReady) await client.del(BATCH_LOCK);
   },
 };
+
+const USAGE_LOCK = "graphify:usage-lock";
+
+/** One worker at a time resends usage reports (queues/usage-report.queue.ts), so none is sent twice at once. */
+export const usageLock = {
+  async acquire(ttlSeconds: number): Promise<boolean> {
+    if (!client.isReady) return false;
+    return (await client.set(USAGE_LOCK, "1", { NX: true, EX: ttlSeconds })) === "OK";
+  },
+
+  async release(): Promise<void> {
+    if (client.isReady) await client.del(USAGE_LOCK);
+  },
+};

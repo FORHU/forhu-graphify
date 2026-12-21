@@ -14,6 +14,7 @@ import EntityLinkSvc from "../src/services/entity-link.service";
 import IngestSvc from "../src/services/ingest.service";
 import { BATCH_GATHER_MS, BATCH_MAX_DOCUMENTS } from "../src/constants/thresholds.constants";
 import { restoreAll, stub } from "./support/stub";
+import { stubUsageReports } from "./support/usage";
 
 const TEXT = "Invoice INV-4471 from Acme Ltd to Maria Reyes for GBP 1,200.00.";
 const apiDoc = (over: Partial<ApiDocument> = {}): ApiDocument => ({
@@ -97,7 +98,7 @@ describe("backfill through the Batch API", () => {
     expect(queued.calls).to.deep.equal([["d1", "c1", "r1"]]);
     expect(replaced.calls).to.have.length(1);
     expect(llm.calls).to.have.length(0);
-    expect(notified.calls[0]).to.deep.equal(["c1", "d1", undefined]);
+    expect(notified.calls[0]).to.deep.equal(["c1", "d1"]);
   });
 
   it("sends waiting documents in one batch, skipping one whose owner withdrew AI consent", async () => {
@@ -134,7 +135,8 @@ describe("backfill through the Batch API", () => {
     const relinked = stub(EntityLinkSvc, "relinkCase", async () => 1);
     const scheduled = stub(CaseRebuildQueue, "schedule", async () => undefined);
     const notified = stub(ApiClient, "graphUpdated", async () => undefined);
-    return { deleted, finished, settled, released, saved, revisions, relinked, scheduled, notified };
+    const reports = stubUsageReports();
+    return { deleted, finished, settled, released, saved, revisions, relinked, scheduled, notified, reports };
   }
 
   it("saves a finished batch's checked mentions, relinks the case, reports the tokens as batch usage and deletes the files", async () => {
@@ -153,6 +155,18 @@ describe("backfill through the Batch API", () => {
     expect(usage).to.include({ batch: true, purpose: "entities", calls: 1, inputTokens: 1000 });
     expect(s.deleted.calls.map((c) => c[0])).to.deep.equal(["file_in", "file_out"]);
     expect(s.finished.calls[0]).to.deep.equal(["b1", "COMPLETED", "completed"]);
+  });
+
+  it("saves the batch's tokens before relinking, so a relink failure doesn't lose them", async () => {
+    stubCommon();
+    const s = stubFinishedBatch("completed", outputLine("d1~0", responseBody(answer)));
+    stub(EntityLinkSvc, "relinkCase", async () => {
+      throw new Error("database down");
+    });
+    await BatchExtractSvc.pollOpen();
+    expect(s.reports.created.calls[0][2]).to.include({ batch: true, purpose: "entities", inputTokens: 1000 });
+    // Not sent yet: the worker's usage loop sends it within a minute.
+    expect(s.notified.calls).to.have.length(0);
   });
 
   it("puts a document back in the queue when part of its answer is missing", async () => {
