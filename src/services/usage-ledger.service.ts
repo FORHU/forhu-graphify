@@ -1,6 +1,7 @@
 import { USAGE_KEEP_SENT_MS, USAGE_MAX_BACKOFF_MS, USAGE_SEND_LIMIT } from "../constants/thresholds.constants";
 import ApiClient, { ApiError } from "../lib/api-client";
 import type { LlmUsage } from "../lib/llm";
+import GraphDocumentRepo from "../repositories/graph-document.repository";
 import UsageReportRepo from "../repositories/usage-report.repository";
 import logger from "../utils/logger";
 
@@ -15,6 +16,12 @@ function reasonOf(err: unknown): string {
   return err instanceof Error ? err.name : "ERROR";
 }
 
+/** A spend as saved: its UsageReport id (null if it couldn't be saved) and the case's tenant code. */
+export interface SavedSpend {
+  id: string | null;
+  tenantCode: string | null;
+}
+
 const numbersOf = (usage: LlmUsage) => ({ model: usage.model, calls: usage.calls, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens });
 
 /**
@@ -24,23 +31,26 @@ const numbersOf = (usage: LlmUsage) => ({ model: usage.model, calls: usage.calls
  * gets every token graphify paid for even when the API is down or the work failed after the calls.
  */
 export default class UsageLedger {
-  /** Saves a spend. Returns its id, or null when there was nothing to save or the database couldn't take it
-   * (then the counts are logged, numbers only, so the spend can still be found). */
-  static async record(caseId: string, documentId: string | undefined, usage: LlmUsage): Promise<string | null> {
-    if (!usage.calls) return null;
+  /** Saves a spend. Returns its id (null when there was nothing to save or the database couldn't take it; then the
+   * counts are logged, numbers only, so the spend can still be found) and the case's tenant code, looked up from
+   * graphify's copy of the case when the caller doesn't know it. */
+  static async record(caseId: string, documentId: string | undefined, usage: LlmUsage, tenantCode?: string | null): Promise<SavedSpend> {
+    if (!usage.calls) return { id: null, tenantCode: tenantCode || null };
     try {
-      return await UsageReportRepo.create(caseId, documentId ?? null, usage);
+      const tenant = tenantCode || (await GraphDocumentRepo.tenantOfCase(caseId));
+      return { id: await UsageReportRepo.create(caseId, documentId ?? null, tenant, usage), tenantCode: tenant };
     } catch (err) {
       logger.warn("Graphify: couldn't save LLM usage", { err, caseId, documentId, unsavedUsage: numbersOf(usage) });
-      return null;
+      return { id: null, tenantCode: tenantCode || null };
     }
   }
 
   /** Sends a spend with the case's graph.updated callback. True once the API has it. A saved spend that fails
    * stays for the retry loop; an unsaved one (`id` null) is only logged, as before UsageReport existed. */
-  static async send(id: string | null, caseId: string, documentId: string | undefined, usage: LlmUsage): Promise<boolean> {
+  static async send(saved: SavedSpend, caseId: string, documentId: string | undefined, usage: LlmUsage): Promise<boolean> {
+    const { id, tenantCode } = saved;
     try {
-      await ApiClient.graphUpdated(caseId, documentId, usage, id ?? undefined);
+      await ApiClient.graphUpdated(caseId, documentId, usage, id ? { usageId: id, tenantCode } : undefined);
     } catch (err) {
       if (id) {
         await UsageReportRepo.markFailed(id, new Date(Date.now() + backoffMs(1)), reasonOf(err)).catch(() => {});
@@ -55,8 +65,8 @@ export default class UsageLedger {
   }
 
   /** Saves a spend and sends it at once. */
-  static async report(caseId: string, documentId: string | undefined, usage: LlmUsage): Promise<boolean> {
-    return UsageLedger.send(await UsageLedger.record(caseId, documentId, usage), caseId, documentId, usage);
+  static async report(caseId: string, documentId: string | undefined, usage: LlmUsage, tenantCode?: string | null): Promise<boolean> {
+    return UsageLedger.send(await UsageLedger.record(caseId, documentId, usage, tenantCode), caseId, documentId, usage);
   }
 
   /** Sends the saved spends whose next try is due, and removes sent ones older than USAGE_KEEP_SENT_MS. */
@@ -65,7 +75,7 @@ export default class UsageLedger {
     let failed = 0;
     for (const row of await UsageReportRepo.listDue(now, USAGE_SEND_LIMIT)) {
       try {
-        await ApiClient.graphUpdated(row.caseId, row.documentId ?? undefined, row.usage, row.id);
+        await ApiClient.graphUpdated(row.caseId, row.documentId ?? undefined, row.usage, { usageId: row.id, tenantCode: row.tenantCode });
         await UsageReportRepo.markSent(row.id, now);
         sent++;
       } catch (err) {

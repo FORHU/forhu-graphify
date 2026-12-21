@@ -3,6 +3,7 @@ CREATE TABLE "UsageReport" (
     "id" TEXT NOT NULL,
     "caseId" TEXT NOT NULL,
     "documentId" TEXT,
+    "tenantCode" TEXT,
     "purpose" TEXT NOT NULL,
     "batch" BOOLEAN NOT NULL DEFAULT false,
     "model" TEXT NOT NULL,

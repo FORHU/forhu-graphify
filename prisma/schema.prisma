@@ -282,6 +282,9 @@ model UsageReport {
   id                String    @id @default(uuid())
   caseId            String
   documentId        String?
+  /// The case's tenant code, sent so the API can file the spend under that tenant (its LlmUsage.tenantId).
+  /// Null when the case has no tenant.
+  tenantCode        String?
   /// "entities" (reading a document) or "clusters" (naming a case's groups): the API's graphifyEntities / graphifyClusters.
   purpose           String
   /// Spent through the OpenAI Batch API, billed at half price.

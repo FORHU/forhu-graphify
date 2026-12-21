@@ -7,12 +7,13 @@ export interface UsageReportRow {
   id: string;
   caseId: string;
   documentId: string | null;
+  tenantCode: string | null;
   attempts: number;
   usage: LlmUsage;
 }
 
 const rowSelect = {
-  id: true, caseId: true, documentId: true, attempts: true, purpose: true, batch: true, model: true,
+  id: true, caseId: true, documentId: true, tenantCode: true, attempts: true, purpose: true, batch: true, model: true,
   calls: true, inputTokens: true, outputTokens: true, cachedInputTokens: true,
 } as const;
 
@@ -22,6 +23,7 @@ const toRow = (r: Selected): UsageReportRow => ({
   id: r.id,
   caseId: r.caseId,
   documentId: r.documentId,
+  tenantCode: r.tenantCode,
   attempts: r.attempts,
   usage: {
     model: r.model, calls: r.calls, inputTokens: r.inputTokens, outputTokens: r.outputTokens, cachedInputTokens: r.cachedInputTokens,
@@ -32,10 +34,10 @@ const toRow = (r: Selected): UsageReportRow => ({
 
 /** graphify's own record of luna's spend (services/usage-ledger.service.ts). */
 export default class UsageReportRepo {
-  static async create(caseId: string, documentId: string | null, usage: LlmUsage): Promise<string> {
+  static async create(caseId: string, documentId: string | null, tenantCode: string | null, usage: LlmUsage): Promise<string> {
     const row = await prisma.usageReport.create({
       data: {
-        caseId, documentId, purpose: usage.purpose ?? "entities", batch: usage.batch === true, model: usage.model,
+        caseId, documentId, tenantCode, purpose: usage.purpose ?? "entities", batch: usage.batch === true, model: usage.model,
         calls: usage.calls, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cachedInputTokens: usage.cachedInputTokens,
       },
       select: { id: true },

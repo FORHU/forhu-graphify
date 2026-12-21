@@ -69,8 +69,9 @@ describe("case build", () => {
     await CaseBuildSvc.rebuild("c1").catch(() => (failed = true));
     expect(failed).to.equal(true);
     expect(s.finished.calls[0].slice(0, 2)).to.deep.equal(["build1", "FAILED"]);
-    expect(s.reports.created.calls[0][2]).to.include({ purpose: "clusters", inputTokens: 300 });
-    expect(s.notified.calls[0][3]).to.equal("u1");
+    expect(s.reports.created.calls[0][3]).to.include({ purpose: "clusters", inputTokens: 300 });
+    // The case's tenant comes from graphify's copy of its documents.
+    expect(s.notified.calls[0][3]).to.deep.equal({ usageId: "u1", tenantCode: "PH" });
   });
 
   it("doesn't send a group to luna unless luna may read all of its documents", async () => {
