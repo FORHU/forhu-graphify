@@ -164,7 +164,8 @@ describe("backfill through the Batch API", () => {
       throw new Error("database down");
     });
     await BatchExtractSvc.pollOpen();
-    expect(s.reports.created.calls[0][2]).to.include({ batch: true, purpose: "entities", inputTokens: 1000 });
+    expect(s.reports.created.calls[0][2]).to.equal("PH");
+    expect(s.reports.created.calls[0][3]).to.include({ batch: true, purpose: "entities", inputTokens: 1000 });
     // Not sent yet: the worker's usage loop sends it within a minute.
     expect(s.notified.calls).to.have.length(0);
   });

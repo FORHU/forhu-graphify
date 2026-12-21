@@ -5,6 +5,13 @@ import type { LlmUsage } from "./llm";
 const TIMEOUT_MS = 30_000;
 const BASE = () => `${ILOVELAWYER_API_URL}/api/internal/graphify`;
 
+/** Sent with a usage report: graphify's id for the spend (the same on every resend, so the API can tell a resent
+ * report from a new one) and the case's tenant, for the API's LlmUsage.tenantId. */
+export interface UsageReportRef {
+  usageId: string;
+  tenantCode?: string | null;
+}
+
 /** What ilovelawyer-api tells graphify about one READY document of a client case. */
 export interface ApiDocument {
   id: string;
@@ -58,11 +65,12 @@ export default class ApiClient {
   }
 
   /** Signed with GRAPHIFY_CALLBACK_SECRET over the exact bytes sent; the API pushes a socket update to the client
-   * and records `usage` (luna's tokens for this document) in its LlmUsage. `usageId` is graphify's id for that spend
-   * (UsageReport), the same on every resend, so the API can tell a resent report from a new one. */
-  static async graphUpdated(caseId: string, documentId?: string, usage?: LlmUsage, usageId?: string): Promise<void> {
+   * and records `usage` (luna's tokens for this document) in its LlmUsage. `report` names that spend (UsageReport):
+   * `usageId` and, when the case has one, `tenantCode`. */
+  static async graphUpdated(caseId: string, documentId?: string, usage?: LlmUsage, report?: UsageReportRef): Promise<void> {
     const body = JSON.stringify({
-      type: "graph.updated", caseId, ...(documentId ? { documentId } : {}), ...(usage ? { usage } : {}), ...(usage && usageId ? { usageId } : {}),
+      type: "graph.updated", caseId, ...(documentId ? { documentId } : {}), ...(usage ? { usage } : {}),
+      ...(usage && report ? { usageId: report.usageId, ...(report.tenantCode ? { tenantCode: report.tenantCode } : {}) } : {}),
     });
     await call(`/callback`, {
       method: "POST",

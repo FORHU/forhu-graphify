@@ -11,7 +11,7 @@ import { DocumentResult, batchLine, collectResults, customId, isComplete } from 
 import { Chunk, ExtractedMention, checkMentions, extractionBatches, extractionCall } from "./entity-extract.service";
 import EntityLinkSvc from "./entity-link.service";
 import EntityResolveSvc, { newKeysOf } from "./entity-resolve.service";
-import UsageLedger from "./usage-ledger.service";
+import UsageLedger, { SavedSpend } from "./usage-ledger.service";
 import IngestSvc, { revisionOf } from "./ingest.service";
 
 /** Why a queued document is not read after all. Short codes only: notes never hold document text. */
@@ -119,11 +119,11 @@ export default class BatchExtractSvc {
     }
 
     // Every case's spend is saved before any relinking, so a failure part way through loses none of it.
-    const saved = new Map<string, { id: string | null; usage: LlmUsage }[]>();
+    const saved = new Map<string, { spend: SavedSpend; usage: LlmUsage }[]>();
     for (const [caseId, entry] of cases) {
-      const spends: { id: string | null; usage: LlmUsage }[] = [];
+      const spends: { spend: SavedSpend; usage: LlmUsage }[] = [];
       for (const usage of [{ ...entry.batchUsage, purpose: "entities" as const }, { ...entry.resolveUsage, purpose: "entities" as const }]) {
-        if (usage.calls) spends.push({ id: await UsageLedger.record(caseId, undefined, usage), usage });
+        if (usage.calls) spends.push({ spend: await UsageLedger.record(caseId, undefined, usage), usage });
       }
       saved.set(caseId, spends);
     }
@@ -133,7 +133,7 @@ export default class BatchExtractSvc {
         await CaseRebuildQueue.schedule(caseId);
       }
       const spends = saved.get(caseId) ?? [];
-      for (const spend of spends) await UsageLedger.send(spend.id, caseId, undefined, spend.usage);
+      for (const { spend, usage } of spends) await UsageLedger.send(spend, caseId, undefined, usage);
       if (entry.read && !spends.length) await IngestSvc.notify(caseId, undefined);
     }
 

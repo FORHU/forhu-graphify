@@ -125,6 +125,12 @@ export default class GraphDocumentRepo {
   }
 
   /** What a case rebuild needs per active document; `labelable` is false when luna may not read it. */
+  /** The case's tenant code, from any of its documents (they all share it); null when unknown or empty. */
+  static async tenantOfCase(caseId: string): Promise<string | null> {
+    const doc = await prisma.graphDocument.findFirst({ where: { caseId, tenantCode: { not: "" } }, select: { tenantCode: true } });
+    return doc?.tenantCode ?? null;
+  }
+
   static async listForBuild(caseId: string): Promise<{ id: string; name: string; labelable: boolean }[]> {
     const rows = await prisma.graphDocument.findMany({ where: { caseId, status: "ACTIVE" }, select: { id: true, name: true, entitiesRevision: true } });
     return rows.map((r) => ({ id: r.id, name: r.name, labelable: r.entitiesRevision !== null }));

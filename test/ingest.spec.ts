@@ -164,14 +164,16 @@ describe("ingest", () => {
       expect(s.scheduled.calls[0]).to.deep.equal(["c1"]);
     });
 
-    it("saves the document's tokens and sends them with an id the API can recognise on a resend", async () => {
+    it("saves the document's tokens and sends them with its tenant and an id the API can recognise on a resend", async () => {
       const s = stubStore();
       stub(ApiClient, "getDocument", async () => apiDoc({ aiAllowed: true }));
       stub(Llm, "structured", async () => ({ parsed: extraction, usage }));
       await IngestSvc.handle(ready);
       expect(s.reports.created.calls[0].slice(0, 2)).to.deep.equal(["c1", "d2"]);
-      expect(s.reports.created.calls[0][2]).to.include({ calls: 1, inputTokens: 900, purpose: "entities" });
-      expect(s.notified.calls[0][3]).to.equal("u1");
+      expect(s.reports.created.calls[0][2]).to.equal("UK");
+      expect(s.reports.created.calls[0][3]).to.include({ calls: 1, inputTokens: 900, purpose: "entities" });
+      expect(s.notified.calls[0][3]).to.deep.equal({ usageId: "u1", tenantCode: "UK" });
+      expect(s.reports.tenantLookups.calls).to.have.length(0);
       expect(s.reports.sent.calls[0][0]).to.equal("u1");
     });
 
@@ -199,7 +201,7 @@ describe("ingest", () => {
       expect(failed).to.equal(true);
       // The event isn't recorded, so SQS delivers it again; the tokens spent this time are in the ledger.
       expect(s.recorded.calls).to.have.length(0);
-      expect(s.reports.created.calls[0][2]).to.include({ calls: 1, inputTokens: 900, outputTokens: 120, purpose: "entities" });
+      expect(s.reports.created.calls[0][3]).to.include({ calls: 1, inputTokens: 900, outputTokens: 120, purpose: "entities" });
     });
 
     it("doesn't call luna without AI consent, and removes mentions made before it was withdrawn", async () => {

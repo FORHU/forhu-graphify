@@ -113,7 +113,7 @@ export default class IngestSvc {
         await IngestSvc.extractEntities(apiDoc, chunks, usage);
       } catch (err) {
         // Calls made before the failure are billed all the same, and the retried event reads the document again.
-        if (usage.calls) await UsageLedger.report(apiDoc.caseId, documentId, usage);
+        if (usage.calls) await UsageLedger.report(apiDoc.caseId, documentId, usage, apiDoc.tenantCode);
         throw err;
       }
     }
@@ -129,7 +129,7 @@ export default class IngestSvc {
     logger.info("Graphify: document linked", {
       documentId, caseId: apiDoc.caseId, freeLinks: links.length, entityLinks, llmCalls: usage?.calls ?? 0, queuedForBatch: queued,
     });
-    await IngestSvc.notify(apiDoc.caseId, documentId, usage);
+    await IngestSvc.notify(apiDoc.caseId, documentId, usage, apiDoc.tenantCode);
     return "linked";
   }
 
@@ -176,9 +176,9 @@ export default class IngestSvc {
 
   /** Best effort: a failed callback only delays the client's view until its next fetch. When it carries luna's
    * token counts for the API's LlmUsage, they are saved first (UsageLedger) and sent again until the API has them. */
-  static async notify(caseId: string, documentId: string | undefined, usage?: LlmUsage): Promise<void> {
+  static async notify(caseId: string, documentId: string | undefined, usage?: LlmUsage, tenantCode?: string | null): Promise<void> {
     if (usage?.calls) {
-      await UsageLedger.report(caseId, documentId, usage);
+      await UsageLedger.report(caseId, documentId, usage, tenantCode);
       return;
     }
     await ApiClient.graphUpdated(caseId, documentId).catch((err) => logger.warn("Graphify: callback to the API failed", { err, caseId, documentId }));

@@ -54,8 +54,10 @@ Every luna call a graph makes is billed, so every one ends up in ilovelawyer-api
 (naming a case's groups). The API attributes each row to the case's owner and organisation, and the admin's LLM Usage
 page shows it with the rest.
 
-- A spend is saved in graphify's `UsageReport` table first (ids and token counts only, no text), then sent in the
-  signed `graph.updated` callback with `usageId`, the report's id, which stays the same on every resend.
+- A spend is saved in graphify's `UsageReport` table first (ids, the tenant code and token counts only, no text),
+  then sent in the signed `graph.updated` callback with `usageId`, the report's id, which stays the same on every
+  resend, and `tenantCode`, the case's tenant (left out when the case has none). The API needs its own change to use
+  them: skip a `usageId` it has already recorded, and file the row under that tenant's `LlmUsage.tenantId`.
 - A callback that fails (API down, timeout, any non-2xx including 404) leaves the report unsent. Every minute one
   worker (a Redis lock) sends the due ones again, waiting 1, 2, 4... minutes between tries, at most an hour.
 - Tokens spent before a failure are reported too: a document whose entities fail to save, a build that fails after
