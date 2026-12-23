@@ -18,7 +18,7 @@ const usage = (model: string) => ({ model, calls: 1, inputTokens: 10, outputToke
 
 /** An OpenAI error as the SDK builds it from a response. */
 function openAiError(status: number, code: string | null, type?: string): APIError {
-  return APIError.generate(status, { code, type, message: "x" }, undefined, new Headers());
+  return APIError.generate(status, { error: { code, type, message: "x" } }, undefined, new Headers());
 }
 
 /** Sets config values for one test. The router reads them through the module's exports at call time, so this changes
@@ -256,13 +256,17 @@ function bedrockProblems(schema: unknown): string[] {
 }
 
 describe("graphify's schemas on Bedrock", () => {
-  it("meet Bedrock's structured output rules", () => {
+  it("meet Bedrock's structured output rules once the integer bounds zod adds are dropped", () => {
     const calls: StructuredCall<unknown>[] = [
       extractionCall("a.pdf", [{ index: 0, page: 1, text: "x" }] as never),
       { schema: tieBreakSchema, name: "same_entity", system: "s", user: "u" },
       { schema: labelSchema, name: "group_labels", system: "s", user: "u" },
     ];
-    for (const c of calls) expect(bedrockProblems(jsonSchemaOf(c)), c.name).to.deep.equal([]);
+    for (const c of calls) {
+      const schema = jsonSchemaOf(c);
+      expect(bedrockProblems(schema), c.name).to.deep.equal([]);
+      expect(schema).not.to.have.property("$schema");
+    }
   });
 });
 

@@ -23,10 +23,30 @@ export function bedrockModelName(id = GRAPHIFY_BEDROCK_MODEL): string {
     .replace(/:\d+$/, "");
 }
 
-/** The same strict JSON Schema OpenAI receives (additionalProperties false, every field required), which also meets
- * Bedrock's structured output rules. */
+/** Keywords Bedrock's structured output refuses with a 400. zod's `.int()` adds safe-integer minimum and maximum, which
+ * OpenAI accepts and Bedrock doesn't; the answer is still checked with the zod schema itself. */
+const UNSUPPORTED = new Set(["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "minLength", "maxLength"]);
+
+function withoutUnsupported(node: unknown): unknown {
+  if (Array.isArray(node)) return node.map(withoutUnsupported);
+  if (!node || typeof node !== "object") return node;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(node)) {
+    if (UNSUPPORTED.has(key) && typeof value === "number") continue;
+    // Bedrock takes minItems 0 or 1 only.
+    if (key === "minItems" && typeof value === "number" && value > 1) continue;
+    out[key] = withoutUnsupported(value);
+  }
+  return out;
+}
+
+/** The strict JSON Schema OpenAI receives (additionalProperties false, every field required), without the keywords
+ * Bedrock's structured output refuses. */
 export function jsonSchemaOf<T>(call: StructuredCall<T>): Record<string, unknown> {
-  return zodTextFormat(call.schema as z.ZodType<T> & z.ZodObject, call.name).schema as Record<string, unknown>;
+  const schema = withoutUnsupported(zodTextFormat(call.schema as z.ZodType<T> & z.ZodObject, call.name).schema) as Record<string, unknown>;
+  // zod marks the schema draft-07; Bedrock reads a subset of draft 2020-12, so the marker is left off.
+  delete schema.$schema;
+  return schema;
 }
 
 /** The Converse request for one structured call. */
