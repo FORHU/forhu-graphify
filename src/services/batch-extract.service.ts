@@ -1,7 +1,7 @@
 import ApiClient, { ApiDocument } from "../lib/api-client";
 import { GRAPHIFY_BATCH_ENABLED } from "../config";
 import { BATCH_MAX_DOCUMENTS, BATCH_MAX_REQUESTS, MAX_MENTIONS_PER_DOCUMENT } from "../constants/thresholds.constants";
-import { LlmBatch, LlmUsage, addUsage, emptyUsage, requestBody } from "../lib/llm";
+import { LlmBatch, LlmUsage, addUsage, emptyUsage, noteOpenAiFailure, openAiSkipReason, requestBody } from "../lib/llm";
 import BatchRepo, { QueuedItem } from "../repositories/batch.repository";
 import EntityRepo from "../repositories/entity.repository";
 import GraphDocumentRepo from "../repositories/graph-document.repository";
@@ -36,6 +36,13 @@ export default class BatchExtractSvc {
   /** Sends up to BATCH_MAX_DOCUMENTS waiting documents as one batch. Returns how many were sent. */
   static async submitPending(): Promise<number> {
     if (!GRAPHIFY_BATCH_ENABLED) return 0;
+    // While OpenAI is out of credits (or its key is refused), the backfill waits rather than going to Bedrock:
+    // it isn't urgent, and the Batch API is half price. Documents stay PENDING and go out once OpenAI answers again.
+    const skip = await openAiSkipReason();
+    if (skip) {
+      logger.info("Graphify: backfill held while OpenAI is unavailable", { reason: skip });
+      return 0;
+    }
     const items = await BatchRepo.listPending(BATCH_MAX_DOCUMENTS);
     const lines: string[] = [];
     const sent: string[] = [];
@@ -56,7 +63,13 @@ export default class BatchExtractSvc {
       sent.push(item.documentId);
     }
     if (!sent.length) return 0;
-    const { batchId } = await LlmBatch.submit(lines.join("\n"));
+    let batchId: string;
+    try {
+      ({ batchId } = await LlmBatch.submit(lines.join("\n")));
+    } catch (err) {
+      await noteOpenAiFailure(err);
+      throw err;
+    }
     await BatchRepo.recordSubmitted(batchId, sent, lines.length);
     logger.info("Graphify: backfill batch sent", { openaiBatchId: batchId, documents: sent.length, requests: lines.length });
     return sent.length;

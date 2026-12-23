@@ -9,7 +9,7 @@ export interface LabelRequest {
   sharedNames: string[];
 }
 
-const labelSchema = z.object({ labels: z.array(z.object({ group: z.number().int(), label: z.string() })) });
+export const labelSchema = z.object({ labels: z.array(z.object({ group: z.number().int(), label: z.string() })) });
 
 export const LABEL_SYSTEM_PROMPT = `You name groups of documents from one person's case file, for the legend of a map of their documents.
 Give each group a short topic name of 1 to 4 words in plain language ("Deposit", "Damage and repairs",

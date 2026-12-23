@@ -38,10 +38,28 @@ export const AWS_SQS_ENDPOINT = process.env.AWS_SQS_ENDPOINT || undefined;
 export const OPENAI_API_KEY = process.env.OPENAI_API_KEY?.trim() || "";
 /** The one chat model for every LLM job (extraction and name tie-breaks). */
 export const GRAPHIFY_LLM_MODEL = process.env.GRAPHIFY_LLM_MODEL?.trim() || "gpt-5.6-luna";
-/** Off switch for extraction while keeping the key set ("false"). */
-export const GRAPHIFY_LLM_ENABLED = process.env.GRAPHIFY_LLM_ENABLED !== "false" && !!OPENAI_API_KEY;
-/** The backfill reads documents through the OpenAI Batch API (half price, within 24 h). "false" reads them directly instead. */
-export const GRAPHIFY_BATCH_ENABLED = GRAPHIFY_LLM_ENABLED && process.env.GRAPHIFY_BATCH_ENABLED !== "false";
+/** Which provider reads first: "openai" (default) or "bedrock". With no OPENAI_API_KEY, Bedrock is used if it is set up. */
+export const GRAPHIFY_LLM_PRIMARY: "openai" | "bedrock" = process.env.GRAPHIFY_LLM_PRIMARY?.trim() === "bedrock" ? "bedrock" : "openai";
+/** "bedrock" sends a call to AWS Bedrock when OpenAI can't answer it (credits used up, a spend limit, a bad key, or an outage
+ * that outlasts the retries). Default "none": OpenAI only, as before. */
+export const GRAPHIFY_LLM_FALLBACK: "bedrock" | "none" = process.env.GRAPHIFY_LLM_FALLBACK?.trim() === "bedrock" ? "bedrock" : "none";
+/** True when Bedrock may be called at all. Credentials come from the AWS SDK's usual chain: AWS_BEARER_TOKEN_BEDROCK
+ * (a Bedrock API key) when set, else the host's role. Never logged. */
+export const BEDROCK_ENABLED = GRAPHIFY_LLM_PRIMARY === "bedrock" || GRAPHIFY_LLM_FALLBACK === "bedrock";
+/** The Bedrock model or inference profile. From ap-southeast-1, Claude models are reached through the global profile. */
+export const GRAPHIFY_BEDROCK_MODEL = process.env.GRAPHIFY_BEDROCK_MODEL?.trim() || "global.anthropic.claude-haiku-5-5";
+/** The Region Bedrock is called in (the source Region for a cross-Region profile). */
+export const GRAPHIFY_BEDROCK_REGION = process.env.GRAPHIFY_BEDROCK_REGION?.trim() || process.env.AWS_REGION || "ap-southeast-1";
+/** Room for a whole answer: a cut-off answer is invalid JSON and is dropped. */
+export const GRAPHIFY_BEDROCK_MAX_TOKENS = Number(process.env.GRAPHIFY_BEDROCK_MAX_TOKENS || 16_000);
+/** How long every worker skips OpenAI after a billing or key error, before trying it again. */
+export const GRAPHIFY_LLM_COOLDOWN_SECONDS = Number(process.env.GRAPHIFY_LLM_COOLDOWN_SECONDS || 900);
+/** Off switch for extraction while keeping the key set ("false"). On when OpenAI has a key or Bedrock is set up. */
+export const GRAPHIFY_LLM_ENABLED = process.env.GRAPHIFY_LLM_ENABLED !== "false" && (!!OPENAI_API_KEY || BEDROCK_ENABLED);
+/** The backfill reads documents through the OpenAI Batch API (half price, within 24 h). "false" reads them directly instead.
+ * Off when Bedrock reads first or there is no OpenAI key: the Batch API is OpenAI's. */
+export const GRAPHIFY_BATCH_ENABLED =
+  GRAPHIFY_LLM_ENABLED && !!OPENAI_API_KEY && GRAPHIFY_LLM_PRIMARY === "openai" && process.env.GRAPHIFY_BATCH_ENABLED !== "false";
 
 /** Settings without which graphify must not run in production. Returns the missing names. */
 export function missingRequiredConfig(extra: Record<string, string> = {}): string[] {
