@@ -20,6 +20,17 @@ comes from email subjects, without an LLM. luna reads a document only while its 
 (the API's `aiAllowed`); withdrawing that removes the document's mentions. Token usage goes back to the API's
 LlmUsage in the signed callback.
 
+Bedrock fallback (off by default): with `GRAPHIFY_LLM_FALLBACK=bedrock`, a call OpenAI can't answer goes to AWS
+Bedrock instead (Claude Haiku 5.5 through the global inference profile, `GRAPHIFY_BEDROCK_MODEL`), with the same
+prompts and the same JSON schema through Converse's structured output. A billing or key error (credits used up, a
+spend or usage limit, 401/403) makes every worker skip OpenAI for `GRAPHIFY_LLM_COOLDOWN_SECONDS` (a Redis key), logs
+"OpenAI unavailable" at error level and raises the `OPENAI_UNAVAILABLE` alarm; meanwhile the backfill holds its
+documents for the Batch API instead of sending them to Bedrock. A rate limit or outage that outlasts the OpenAI SDK's
+retries sends only that call to Bedrock; a bad request is thrown as before. `GRAPHIFY_LLM_PRIMARY=bedrock` reads with
+Bedrock only. Bedrock signs in with `AWS_BEARER_TOKEN_BEDROCK` (a Bedrock API key) when set, else the AWS SDK's usual
+credentials. Usage is reported under the model's short name (`claude-haiku-5-5`), which needs a line in the API's
+price table to be costed.
+
 Phase 3 (groups and the graph view): 20 seconds after a case's last change (`graphify:rebuild-due` in Redis,
 one rebuild per case at a time), the worker runs Louvain over the case's links to find groups of documents and
 weighted PageRank to find the key ones. A group that keeps at least half its members keeps its id, and keeps its
@@ -210,6 +221,8 @@ npm run load-test -- --documents 100   # stop your own dev:worker first; uses it
 | API calls fail with 500 after a pull | The API's database is missing a migration | `npx prisma migrate deploy` in ilovelawyer-api |
 | API `prisma migrate` fails with `P3015` (missing migration file) | An empty folder in `prisma/migrations`, left by switching branches (git doesn't track empty folders) | Delete the empty folder (`rmdir` refuses unless it's empty), then migrate |
 | Only free links, no shared names or references | No `OPENAI_API_KEY`, `GRAPHIFY_LLM_ENABLED=false`, or the client hasn't allowed the AI to read the case | Set the key, or allow AI on the case |
+| Worker logs "OpenAI unavailable, using Bedrock" | OpenAI refused graphify for credits, a spend limit or the key; documents are read through Bedrock for `GRAPHIFY_LLM_COOLDOWN_SECONDS` at a time | Add credits, raise the limit or fix `OPENAI_API_KEY`. It switches back by itself |
+| Bedrock calls fail with `AccessDeniedException` | The Bedrock key or role may not call the model, or the model isn't turned on in the AWS account | Check the key's permissions for `GRAPHIFY_BEDROCK_MODEL` and model access in the Bedrock console |
 | Images join the graph but never link | The API reads images with OCR (AWS Textract), which may not be set up on your machine | Expected locally; use PDF, Word or text files to test links |
 | `EPERM` during `npm install` or `prisma generate` (Windows) | `dev` / `dev:worker` hold Prisma's engine file | Stop both, run the command, start them again |
 | Messages land in `graphify-events-dlq` | An event failed 5 times | Check the worker log for the error (the `/v1/metrics` alarm `DEAD_LETTERS` fires too), fix it, then re-send with the API's `npm run graphify:backfill -- --case <caseId>` |

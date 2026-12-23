@@ -34,6 +34,9 @@ name: Deploy Production
 #        GRAPHIFY_CALLBACK_SECRET  must equal ilovelawyer-api's production value
 #        OPENAI_API_KEY            optional; without it graphify makes only the
 #                                  free links and skips entity extraction
+#        AWS_BEARER_TOKEN_BEDROCK  optional; a Bedrock API key for the Bedrock fallback
+#                                  (GRAPHIFY_LLM_FALLBACK=bedrock, a variable). Without it the
+#                                  host role is used, which then needs Bedrock permission
 #   3. The SQS queues graphify-events and graphify-events-dlq must exist. They
 #      are in forhu-terraform-v2/ilovelawyer-prod/graphify-queues.tf -- unlike
 #      the dev pair, production queues are not self-service.
@@ -135,6 +138,12 @@ jobs:
           GRAPHIFY_LLM_MODEL: ${{ vars.GRAPHIFY_LLM_MODEL }}
           GRAPHIFY_LLM_ENABLED: ${{ vars.GRAPHIFY_LLM_ENABLED }}
           GRAPHIFY_BATCH_ENABLED: ${{ vars.GRAPHIFY_BATCH_ENABLED }}
+          AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
+          GRAPHIFY_LLM_PRIMARY: ${{ vars.GRAPHIFY_LLM_PRIMARY }}
+          GRAPHIFY_LLM_FALLBACK: ${{ vars.GRAPHIFY_LLM_FALLBACK }}
+          GRAPHIFY_BEDROCK_MODEL: ${{ vars.GRAPHIFY_BEDROCK_MODEL }}
+          GRAPHIFY_BEDROCK_REGION: ${{ vars.GRAPHIFY_BEDROCK_REGION }}
+          GRAPHIFY_LLM_COOLDOWN_SECONDS: ${{ vars.GRAPHIFY_LLM_COOLDOWN_SECONDS }}
           JSON_BODY_LIMIT: ${{ vars.JSON_BODY_LIMIT }}
           LOG_LEVEL: ${{ vars.LOG_LEVEL }}
           LOG_RETENTION_DAYS: ${{ vars.LOG_RETENTION_DAYS }}
@@ -186,6 +195,12 @@ jobs:
           add GRAPHIFY_LLM_MODEL       "${GRAPHIFY_LLM_MODEL:-}"
           add GRAPHIFY_LLM_ENABLED     "${GRAPHIFY_LLM_ENABLED:-}"
           add GRAPHIFY_BATCH_ENABLED   "${GRAPHIFY_BATCH_ENABLED:-}"
+          add AWS_BEARER_TOKEN_BEDROCK "${AWS_BEARER_TOKEN_BEDROCK:-}"
+          add GRAPHIFY_LLM_PRIMARY     "${GRAPHIFY_LLM_PRIMARY:-}"
+          add GRAPHIFY_LLM_FALLBACK    "${GRAPHIFY_LLM_FALLBACK:-}"
+          add GRAPHIFY_BEDROCK_MODEL   "${GRAPHIFY_BEDROCK_MODEL:-}"
+          add GRAPHIFY_BEDROCK_REGION  "${GRAPHIFY_BEDROCK_REGION:-}"
+          add GRAPHIFY_LLM_COOLDOWN_SECONDS "${GRAPHIFY_LLM_COOLDOWN_SECONDS:-}"
           add JSON_BODY_LIMIT          "${JSON_BODY_LIMIT:-}"
           add LOG_LEVEL                "${LOG_LEVEL:-}"
           add LOG_RETENTION_DAYS       "${LOG_RETENTION_DAYS:-}"
