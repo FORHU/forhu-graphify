@@ -114,7 +114,7 @@ export function newKeysOf(mentions: ExtractedMention[]): NewKey[] {
   return [...keys.values()];
 }
 
-const tieBreakSchema = z.object({ answers: z.array(z.object({ pair: z.number().int(), same: z.enum(["yes", "no", "unsure"]) })) });
+export const tieBreakSchema = z.object({ answers: z.array(z.object({ pair: z.number().int(), same: z.enum(["yes", "no", "unsure"]) })) });
 
 export const TIE_BREAK_SYSTEM_PROMPT = `You decide whether two mentions from documents of the same case name the same real-world thing.
 Answer "yes" only when the text makes it clear, "no" when it is clearly different, else "unsure".

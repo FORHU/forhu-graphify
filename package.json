@@ -23,6 +23,7 @@
     "postinstall": "prisma generate"
   },
   "dependencies": {
+    "@aws-sdk/client-bedrock-runtime": "^3.1196.0",
     "@aws-sdk/client-sqs": "^3.1187.0",
     "@prisma/client": "^5.20.0",
     "dotenv": "^16.3.1",

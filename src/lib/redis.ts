@@ -106,3 +106,19 @@ export const usageLock = {
     if (client.isReady) await client.del(USAGE_LOCK);
   },
 };
+
+const OPENAI_UNAVAILABLE = "graphify:llm:openai-unavailable";
+
+/** Shared by every graphify process: while set, OpenAI is skipped and calls go to Bedrock (lib/llm.ts). Holds the
+ * reason ("quota" or "auth") and expires after the cooldown, when the next call tries OpenAI again. */
+export const openAiCircuit = {
+  async open(reason: string, seconds: number): Promise<void> {
+    if (client.isReady) await client.set(OPENAI_UNAVAILABLE, reason, { EX: seconds });
+  },
+
+  /** The reason OpenAI is being skipped, or null. Null too while Redis is down. */
+  async reason(): Promise<string | null> {
+    if (!client.isReady) return null;
+    return client.get(OPENAI_UNAVAILABLE);
+  },
+};
