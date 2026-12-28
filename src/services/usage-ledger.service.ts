@@ -1,6 +1,6 @@
 import { USAGE_KEEP_SENT_MS, USAGE_MAX_BACKOFF_MS, USAGE_SEND_LIMIT } from "../constants/thresholds.constants";
 import ApiClient, { ApiError } from "../lib/api-client";
-import type { LlmUsage } from "../lib/llm";
+import { type LlmUsage, usageParts } from "../lib/llm";
 import GraphDocumentRepo from "../repositories/graph-document.repository";
 import UsageReportRepo from "../repositories/usage-report.repository";
 import logger from "../utils/logger";
@@ -25,13 +25,13 @@ export interface SavedSpend {
 const numbersOf = (usage: LlmUsage) => ({ model: usage.model, calls: usage.calls, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens });
 
 /**
- * Every graph's luna spend on its way to ilovelawyer-api's LlmUsage ledger (features graphifyEntities and
+ * Every graph's LLM spend (OpenAI's, and its Bedrock backup's) on its way to ilovelawyer-api's LlmUsage ledger (features graphifyEntities and
  * graphifyClusters). A spend is saved first (UsageReport) and then sent in the signed graph.updated callback;
  * a send that fails stays saved and the worker sends it again (queues/usage-report.queue.ts), so the ledger
  * gets every token graphify paid for even when the API is down or the work failed after the calls.
  */
 export default class UsageLedger {
-  /** Saves a spend. Returns its id (null when there was nothing to save or the database couldn't take it; then the
+  /** Saves a spend of one model (split a total with usageParts first: only `usage`'s own model is saved). Returns its id (null when there was nothing to save or the database couldn't take it; then the
    * counts are logged, numbers only, so the spend can still be found) and the case's tenant code, looked up from
    * graphify's copy of the case when the caller doesn't know it. */
   static async record(caseId: string, documentId: string | undefined, usage: LlmUsage, tenantCode?: string | null): Promise<SavedSpend> {
@@ -64,9 +64,14 @@ export default class UsageLedger {
     return true;
   }
 
-  /** Saves a spend and sends it at once. */
+  /** Saves a spend and sends it at once: one report per model (usageParts), so calls Bedrock answered when OpenAI
+   * couldn't are recorded and priced apart from OpenAI's. True once the API has every part. */
   static async report(caseId: string, documentId: string | undefined, usage: LlmUsage, tenantCode?: string | null): Promise<boolean> {
-    return UsageLedger.send(await UsageLedger.record(caseId, documentId, usage, tenantCode), caseId, documentId, usage);
+    let all = true;
+    for (const part of usageParts(usage)) {
+      if (!(await UsageLedger.send(await UsageLedger.record(caseId, documentId, part, tenantCode), caseId, documentId, part))) all = false;
+    }
+    return all;
   }
 
   /** Sends the saved spends whose next try is due, and removes sent ones older than USAGE_KEEP_SENT_MS. */

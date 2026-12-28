@@ -28,8 +28,8 @@ spend or usage limit, 401/403) makes every worker skip OpenAI for `GRAPHIFY_LLM_
 documents for the Batch API instead of sending them to Bedrock. A rate limit or outage that outlasts the OpenAI SDK's
 retries sends only that call to Bedrock; a bad request is thrown as before. `GRAPHIFY_LLM_PRIMARY=bedrock` reads with
 Bedrock only. Bedrock signs in with `AWS_BEARER_TOKEN_BEDROCK` (a Bedrock API key) when set, else the AWS SDK's usual
-credentials. Usage is reported under the model's short name (`claude-haiku-5-5`), which needs a line in the API's
-price table to be costed.
+credentials. Bedrock's calls are reported as `bedrock/` and the profile ID (`bedrock/global.anthropic.claude-haiku-5-5`),
+which ilovelawyer-api records as provider BEDROCK, apart from OpenAI, and prices from its own table.
 
 Phase 3 (groups and the graph view): 20 seconds after a case's last change (`graphify:rebuild-due` in Redis,
 one rebuild per case at a time), the worker runs Louvain over the case's links to find groups of documents and
@@ -60,11 +60,14 @@ level as `Graphify alarm: <CODE>` when it starts and hourly while it lasts, so a
 
 ## LLM usage
 
-Every luna call a graph makes is billed, so every one ends up in ilovelawyer-api's LlmUsage ledger, under
+Every LLM call a graph makes (OpenAI's, or its Bedrock backup's) is billed, so every one ends up in ilovelawyer-api's
+LlmUsage ledger, under
 `graphifyEntities` (reading a document: extraction and name tie-breaks, direct or `batch: true`) or `graphifyClusters`
 (naming a case's groups). The API attributes each row to the case's owner and organisation, and the admin's LLM Usage
 page shows it with the rest.
 
+- A spend is kept per model: when calls for one document or group switch between OpenAI and Bedrock, each model's
+  calls are saved and sent as their own report, so each is priced at its own rate.
 - A spend is saved in graphify's `UsageReport` table first (ids, the tenant code and token counts only, no text),
   then sent in the signed `graph.updated` callback with `usageId`, the report's id, which stays the same on every
   resend, and `tenantCode`, the case's tenant (left out when the case has none). The API needs its own change to use

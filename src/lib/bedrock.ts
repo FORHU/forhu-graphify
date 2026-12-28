@@ -14,13 +14,12 @@ function bedrock(): BedrockRuntimeClient {
   return client;
 }
 
-/** The name LlmUsage reports, for ilovelawyer-api's price table: the profile ID without its Region prefix, provider
- * and version ("global.anthropic.claude-haiku-5-5" -> "claude-haiku-5-5"). */
+/** The name LlmUsage reports: "bedrock/" and the model or profile ID ("bedrock/global.anthropic.claude-haiku-5-5"), the
+ * form chat-wonder-v2-api's Bedrock backup reports too. ilovelawyer-api records a "bedrock/" name as provider BEDROCK,
+ * apart from OpenAI, and prices it by the profile's scope (a geographic or in-Region profile costs 10% more than
+ * global). */
 export function bedrockModelName(id = GRAPHIFY_BEDROCK_MODEL): string {
-  return id
-    .replace(/^(global|us|us-gov|eu|apac|au|jp|in|ca)\./, "")
-    .replace(/^[a-z0-9-]+\./, "")
-    .replace(/:\d+$/, "");
+  return `bedrock/${id.trim()}`;
 }
 
 /** Keywords Bedrock's structured output refuses with a 400. zod's `.int()` adds safe-integer minimum and maximum, which

@@ -18,19 +18,51 @@ export interface LlmUsage {
   purpose?: "entities" | "clusters";
   /** Spent through the Batch API (the backfill), which OpenAI bills at half price. */
   batch?: boolean;
+  /** Calls another model answered (the provider changed partway, OpenAI to its Bedrock backup or back), one entry per
+   * model, kept apart so each is priced at its own rate. The counts above are `model`'s alone. */
+  others?: LlmUsage[];
 }
 
 export const emptyUsage = (model = GRAPHIFY_LLM_MODEL): LlmUsage => ({ model, calls: 0, inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 });
 
-/** Sums `more` into `into`. An empty total takes the model of the first calls added, so a document read by Bedrock is
- * priced as Bedrock. If the provider changes partway through one document, the total keeps the first model. */
-export function addUsage(into: LlmUsage, more: LlmUsage): LlmUsage {
-  if (!into.calls && more.calls) into.model = more.model;
+function addCounts(into: LlmUsage, more: LlmUsage): void {
   into.calls += more.calls;
   into.inputTokens += more.inputTokens;
   into.outputTokens += more.outputTokens;
   into.cachedInputTokens += more.cachedInputTokens;
+}
+
+/** Sums `more` into `into`. An empty total takes the model of the first calls added, so a document read by Bedrock is
+ * priced as Bedrock. Calls by another model, when the provider changes partway, go to `into.others` under their own
+ * model, so OpenAI's and Bedrock's tokens are never priced at one rate. */
+export function addUsage(into: LlmUsage, more: LlmUsage): LlmUsage {
+  if (more.calls) {
+    if (!into.calls && !into.others?.length) into.model = more.model;
+    if (more.model === into.model) addCounts(into, more);
+    else {
+      into.others ??= [];
+      let other = into.others.find((o) => o.model === more.model);
+      if (!other) into.others.push((other = { model: more.model, calls: 0, inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 }));
+      addCounts(other, more);
+    }
+  }
+  for (const other of more.others ?? []) addUsage(into, other);
   return into;
+}
+
+/** A total split into one usage per model, each carrying the total's purpose and batch flag and none empty: what the API
+ * records as one LlmUsage row each. */
+export function usageParts(usage: LlmUsage): LlmUsage[] {
+  const shared = { ...(usage.purpose ? { purpose: usage.purpose } : {}), ...(usage.batch ? { batch: true } : {}) };
+  const counts = (u: LlmUsage): LlmUsage => ({
+    model: u.model, calls: u.calls, inputTokens: u.inputTokens, outputTokens: u.outputTokens, cachedInputTokens: u.cachedInputTokens, ...shared,
+  });
+  return [usage, ...(usage.others ?? [])].map(counts).filter((part) => part.calls > 0);
+}
+
+/** Calls across every model in a total. */
+export function totalCalls(usage: LlmUsage | null | undefined): number {
+  return (usage?.calls ?? 0) + (usage?.others ?? []).reduce((sum, o) => sum + o.calls, 0);
 }
 
 /** One structured call: the model must answer in `schema` (OpenAI structured outputs), so nothing is parsed
