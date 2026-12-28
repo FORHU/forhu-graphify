@@ -1,7 +1,7 @@
 import ApiClient, { ApiDocument } from "../lib/api-client";
 import { GRAPHIFY_BATCH_ENABLED } from "../config";
 import { BATCH_MAX_DOCUMENTS, BATCH_MAX_REQUESTS, MAX_MENTIONS_PER_DOCUMENT } from "../constants/thresholds.constants";
-import { LlmBatch, LlmUsage, addUsage, emptyUsage, noteOpenAiFailure, openAiSkipReason, requestBody } from "../lib/llm";
+import { LlmBatch, LlmUsage, addUsage, emptyUsage, noteOpenAiFailure, openAiSkipReason, requestBody, usageParts } from "../lib/llm";
 import BatchRepo, { QueuedItem } from "../repositories/batch.repository";
 import EntityRepo from "../repositories/entity.repository";
 import GraphDocumentRepo from "../repositories/graph-document.repository";
@@ -135,7 +135,8 @@ export default class BatchExtractSvc {
     const saved = new Map<string, { spend: SavedSpend; usage: LlmUsage }[]>();
     for (const [caseId, entry] of cases) {
       const spends: { spend: SavedSpend; usage: LlmUsage }[] = [];
-      for (const usage of [{ ...entry.batchUsage, purpose: "entities" as const }, { ...entry.resolveUsage, purpose: "entities" as const }]) {
+      // One spend per model: a resolve call Bedrock answered is recorded apart from OpenAI's.
+      for (const usage of [{ ...entry.batchUsage, purpose: "entities" as const }, { ...entry.resolveUsage, purpose: "entities" as const }].flatMap(usageParts)) {
         if (usage.calls) spends.push({ spend: await UsageLedger.record(caseId, undefined, usage), usage });
       }
       saved.set(caseId, spends);

@@ -3,7 +3,7 @@ import { APIConnectionTimeoutError, APIError } from "openai";
 import { z } from "zod";
 import type { ConverseCommandOutput } from "@aws-sdk/client-bedrock-runtime";
 import * as config from "../src/config";
-import Llm, { StructuredCall, addUsage, emptyUsage, noteOpenAiFailure, openAiSkipReason, resetOpenAiSkip } from "../src/lib/llm";
+import Llm, { StructuredCall, addUsage, emptyUsage, noteOpenAiFailure, openAiSkipReason, resetOpenAiSkip, totalCalls, usageParts } from "../src/lib/llm";
 import { bedrockModelName, converseInput, jsonSchemaOf, readConverse } from "../src/lib/bedrock";
 import { classifyOpenAiError } from "../src/lib/llm-errors";
 import { openAiCircuit } from "../src/lib/redis";
@@ -175,18 +175,46 @@ describe("usage totals across providers", () => {
     const total = emptyUsage();
     addUsage(total, emptyUsage());
     expect(total.model).to.equal("gpt-5.6-luna");
-    addUsage(total, usage("claude-haiku-5-5"));
+    addUsage(total, usage("bedrock/global.anthropic.claude-haiku-5-5"));
+    addUsage(total, usage("bedrock/global.anthropic.claude-haiku-5-5"));
+    expect(total).to.include({ model: "bedrock/global.anthropic.claude-haiku-5-5", calls: 2, inputTokens: 20 });
+    expect(total.others).to.equal(undefined);
+  });
+
+  it("keeps another model's calls apart when the provider changes partway", () => {
+    const total = { ...emptyUsage(), purpose: "entities" as const };
     addUsage(total, usage("gpt-5.6-luna"));
-    expect(total).to.include({ model: "claude-haiku-5-5", calls: 2, inputTokens: 20 });
+    addUsage(total, usage("bedrock/global.anthropic.claude-haiku-5-5"));
+    addUsage(total, usage("gpt-5.6-luna"));
+    addUsage(total, usage("bedrock/global.anthropic.claude-haiku-5-5"));
+    expect(total).to.include({ model: "gpt-5.6-luna", calls: 2, inputTokens: 20 });
+    expect(totalCalls(total)).to.equal(4);
+    expect(usageParts(total)).to.deep.equal([
+      { model: "gpt-5.6-luna", calls: 2, inputTokens: 20, outputTokens: 4, cachedInputTokens: 0, purpose: "entities" },
+      { model: "bedrock/global.anthropic.claude-haiku-5-5", calls: 2, inputTokens: 20, outputTokens: 4, cachedInputTokens: 0, purpose: "entities" },
+    ]);
+  });
+
+  it("merges a total that already has others, and drops empty parts", () => {
+    const inner = emptyUsage();
+    addUsage(inner, usage("bedrock/global.anthropic.claude-haiku-5-5"));
+    addUsage(inner, usage("gpt-5.6-luna"));
+    const outer = { ...emptyUsage(), batch: true };
+    addUsage(outer, usage("gpt-5.6-luna"));
+    addUsage(outer, inner);
+    expect(usageParts(outer)).to.deep.equal([
+      { model: "gpt-5.6-luna", calls: 2, inputTokens: 20, outputTokens: 4, cachedInputTokens: 0, batch: true },
+      { model: "bedrock/global.anthropic.claude-haiku-5-5", calls: 1, inputTokens: 10, outputTokens: 2, cachedInputTokens: 0, batch: true },
+    ]);
+    expect(usageParts(emptyUsage())).to.deep.equal([]);
   });
 });
 
 describe("the Bedrock request", () => {
-  it("names the model as the API's price table expects", () => {
-    expect(bedrockModelName("global.anthropic.claude-haiku-5-5")).to.equal("claude-haiku-5-5");
-    expect(bedrockModelName("au.anthropic.claude-haiku-4-5-20251001-v1:0")).to.equal("claude-haiku-4-5-20251001-v1");
-    expect(bedrockModelName("global.amazon.nova-2-lite-v1:0")).to.equal("nova-2-lite-v1");
-    expect(bedrockModelName("anthropic.claude-haiku-5-5")).to.equal("claude-haiku-5-5");
+  it("names the model as the API records Bedrock: bedrock/ and the profile ID", () => {
+    expect(bedrockModelName("global.anthropic.claude-haiku-5-5")).to.equal("bedrock/global.anthropic.claude-haiku-5-5");
+    expect(bedrockModelName(" au.anthropic.claude-haiku-4-5-20251001-v1:0")).to.equal("bedrock/au.anthropic.claude-haiku-4-5-20251001-v1:0");
+    expect(bedrockModelName("anthropic.claude-haiku-5-5")).to.equal("bedrock/anthropic.claude-haiku-5-5");
   });
 
   it("sends the prompts and the strict schema through Converse's structured output", () => {

@@ -1,7 +1,7 @@
 import ApiClient, { ApiDocument } from "../lib/api-client";
 import { GRAPHIFY_BATCH_ENABLED, GRAPHIFY_LLM_ENABLED } from "../config";
 import { CHUNK_PAGE_SIZE, MAX_EXTRACT_CHARS, MAX_TEXT_CHARS, NEAREST_CANDIDATES } from "../constants/thresholds.constants";
-import { LlmUsage, emptyUsage } from "../lib/llm";
+import { LlmUsage, emptyUsage, totalCalls } from "../lib/llm";
 import EdgeRepo from "../repositories/edge.repository";
 import EntityRepo from "../repositories/entity.repository";
 import GraphDocumentRepo from "../repositories/graph-document.repository";
@@ -127,7 +127,7 @@ export default class IngestSvc {
     await CaseRebuildQueue.schedule(apiDoc.caseId);
 
     logger.info("Graphify: document linked", {
-      documentId, caseId: apiDoc.caseId, freeLinks: links.length, entityLinks, llmCalls: usage?.calls ?? 0, queuedForBatch: queued,
+      documentId, caseId: apiDoc.caseId, freeLinks: links.length, entityLinks, llmCalls: totalCalls(usage), queuedForBatch: queued,
     });
     await IngestSvc.notify(apiDoc.caseId, documentId, usage, apiDoc.tenantCode);
     return "linked";

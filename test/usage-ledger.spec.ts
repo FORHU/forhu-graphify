@@ -25,6 +25,18 @@ describe("LLM usage ledger", () => {
     expect(r.failed.calls).to.have.length(0);
   });
 
+  it("saves and sends each model's calls as their own report when OpenAI and Bedrock both answered", async () => {
+    const r = stubUsageReports();
+    const notified = stub(ApiClient, "graphUpdated", async () => undefined);
+    const bedrock = { model: "bedrock/global.anthropic.claude-haiku-5-5", calls: 1, inputTokens: 900, outputTokens: 100, cachedInputTokens: 0 };
+    expect(await UsageLedger.report("c1", "d1", { ...usage, others: [bedrock] }, "UK")).to.equal(true);
+    expect(r.created.calls.map((c) => c[3])).to.deep.equal([usage, { ...bedrock, purpose: "entities" }]);
+    expect(notified.calls.map((c) => [c[2], c[3]])).to.deep.equal([
+      [usage, { usageId: "u1", tenantCode: "UK" }],
+      [{ ...bedrock, purpose: "entities" }, { usageId: "u2", tenantCode: "UK" }],
+    ]);
+  });
+
   it("keeps a spend whose callback failed, to try again in a minute", async () => {
     const r = stubUsageReports();
     stub(ApiClient, "graphUpdated", async () => {
