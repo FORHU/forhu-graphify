@@ -77,3 +77,15 @@ export const ALARM_REBUILD_FAILURES_PER_HOUR = 3;
 export const ALARM_SLOW_REBUILD_MS = 2 * 60_000;
 /** OpenAI promises a batch within 24 hours. */
 export const BATCH_OVERDUE_MS = 25 * 3600_000;
+
+// LLM usage: each spend is saved (UsageReport) and sent to the API's LlmUsage ledger (services/usage-ledger.service.ts).
+/** How often the worker sends usage reports the API hasn't acknowledged yet. */
+export const USAGE_TICK_MS = 60_000;
+/** Reports sent per tick; more wait for the next. */
+export const USAGE_SEND_LIMIT = 200;
+/** A failed send waits 1, 2, 4... minutes before the next try, never more than this. */
+export const USAGE_MAX_BACKOFF_MS = 60 * 60_000;
+/** Sent reports are kept this long, for checking graphify's spend against the API's ledger, then removed. */
+export const USAGE_KEEP_SENT_MS = 30 * 24 * 3600_000;
+/** A report still unsent after this long means the API isn't recording graphify's spend. */
+export const ALARM_USAGE_UNSENT_MS = 60 * 60_000;

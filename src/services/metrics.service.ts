@@ -1,9 +1,10 @@
 import { GRAPHIFY_EVENTS_DLQ_URL, GRAPHIFY_EVENTS_QUEUE_URL, GRAPHIFY_LLM_FALLBACK, GRAPHIFY_LLM_PRIMARY } from "../config";
 import { openAiSkipReason } from "../lib/llm";
-import { ALARM_QUEUE_BACKLOG, ALARM_REBUILD_FAILURES_PER_HOUR, ALARM_SLOW_REBUILD_MS, BATCH_OVERDUE_MS, REBUILD_OVERDUE_MS } from "../constants/thresholds.constants";
+import { ALARM_QUEUE_BACKLOG, ALARM_REBUILD_FAILURES_PER_HOUR, ALARM_SLOW_REBUILD_MS, ALARM_USAGE_UNSENT_MS, BATCH_OVERDUE_MS, REBUILD_OVERDUE_MS } from "../constants/thresholds.constants";
 import prisma from "../lib/prisma";
 import { rebuildSchedule } from "../lib/redis";
 import { queueDepth } from "../lib/sqs";
+import UsageReportRepo from "../repositories/usage-report.repository";
 
 /** A point-in-time view of graphify's health: what is waiting, how rebuilds are doing, how the backfill stands. */
 export interface GraphifyMetrics {
@@ -22,10 +23,14 @@ export interface GraphifyMetrics {
   graph: { cases: number; documents: number; links: number; entities: number };
   /** Which provider reads first, the fallback, and why OpenAI is being skipped ("quota", "auth") or null. */
   llm: { primary: "openai" | "bedrock"; fallback: "bedrock" | "none"; openaiUnavailable: string | null };
+  /** LLM spend not yet in the API's LlmUsage ledger (UsageReport rows the API hasn't acknowledged). */
+  usage: { unsent: number; oldestUnsentMs: number | null };
 }
 
 export interface Alarm {
-  code: "SQS_UNREADABLE" | "DEAD_LETTERS" | "QUEUE_BACKLOG" | "REBUILDS_OVERDUE" | "REBUILDS_FAILING" | "SLOW_REBUILDS" | "BACKFILL_FAILED" | "BATCH_OVERDUE" | "OPENAI_UNAVAILABLE";
+  code:
+    | "SQS_UNREADABLE" | "DEAD_LETTERS" | "QUEUE_BACKLOG" | "REBUILDS_OVERDUE" | "REBUILDS_FAILING" | "SLOW_REBUILDS" | "BACKFILL_FAILED" | "BATCH_OVERDUE"
+    | "OPENAI_UNAVAILABLE" | "USAGE_UNSENT";
   message: string;
 }
 
@@ -50,6 +55,9 @@ export function alarmsFor(m: GraphifyMetrics): Alarm[] {
     alarms.push({ code: "OPENAI_UNAVAILABLE", message: `OpenAI is ${why}: documents are read through Bedrock and the backfill is held` });
   }
   if ((m.backfill.oldestOpenBatchMs ?? 0) > BATCH_OVERDUE_MS) alarms.push({ code: "BATCH_OVERDUE", message: "An OpenAI batch has been open for over 25 hours" });
+  if ((m.usage.oldestUnsentMs ?? 0) > ALARM_USAGE_UNSENT_MS) {
+    alarms.push({ code: "USAGE_UNSENT", message: `${m.usage.unsent} LLM usage report(s) not in the API's LlmUsage ledger, the oldest for over an hour` });
+  }
   return alarms;
 }
 
@@ -57,7 +65,7 @@ export default class MetricsSvc {
   static async snapshot(now = new Date()): Promise<GraphifyMetrics> {
     const dayAgo = new Date(now.getTime() - 24 * 3600_000);
     const hourAgo = new Date(now.getTime() - 3600_000);
-    const [events, deadLetters, schedule, builds, failedLastHour, items, openBatches, cases, documents, links, entities, openaiUnavailable] = await Promise.all([
+    const [events, deadLetters, schedule, builds, failedLastHour, items, openBatches, cases, documents, links, entities, openaiUnavailable, unsentUsage] = await Promise.all([
       queueDepth(GRAPHIFY_EVENTS_QUEUE_URL),
       queueDepth(GRAPHIFY_EVENTS_DLQ_URL),
       rebuildSchedule.counts(REBUILD_OVERDUE_MS).catch(() => null),
@@ -70,6 +78,7 @@ export default class MetricsSvc {
       prisma.documentEdge.count({ where: { hiddenByClient: false } }),
       prisma.entity.count(),
       openAiSkipReason(),
+      UsageReportRepo.unsentSummary(),
     ]);
     const durations = builds.filter((b) => b.finishedAt).map((b) => b.finishedAt!.getTime() - b.startedAt.getTime()).sort((a, b) => a - b);
     const byStatus = Object.fromEntries(items.map((i) => [i.status, i._count._all]));
@@ -97,6 +106,7 @@ export default class MetricsSvc {
       },
       graph: { cases, documents, links, entities },
       llm: { primary: GRAPHIFY_LLM_PRIMARY, fallback: GRAPHIFY_LLM_FALLBACK, openaiUnavailable },
+      usage: { unsent: unsentUsage.count, oldestUnsentMs: unsentUsage.oldest ? now.getTime() - unsentUsage.oldest.getTime() : null },
     };
   }
 }

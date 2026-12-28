@@ -11,6 +11,7 @@ import GraphDocumentRepo from "../repositories/graph-document.repository";
 import logger from "../utils/logger";
 import { buildFingerprint, clusterCase } from "./case-cluster";
 import CommunityLabelSvc, { LabelRequest } from "./community-label.service";
+import UsageLedger from "./usage-ledger.service";
 
 export type BuildOutcome = "built" | "unchanged" | "busy";
 
@@ -77,13 +78,12 @@ export default class CaseBuildSvc {
         logger.info("Graphify: case rebuilt", { caseId, version: build.version, documents: ids.length, groups: result.communities.length, named: toName.length });
       } catch (err) {
         await CaseBuildRepo.finish(build.id, "FAILED", usage, err instanceof Error ? err.name : "ERROR").catch(() => {});
+        // Groups were named and billed even though the build didn't save: the ledger still gets the tokens.
+        if (usage?.calls) await UsageLedger.report(caseId, undefined, usage);
         throw err;
       }
-      await ApiClient.graphUpdated(caseId, undefined, usage ?? undefined).catch((err) =>
-        logger.warn("Graphify: callback to the API failed", {
-          err, caseId, ...(usage ? { lostUsage: { model: usage.model, calls: usage.calls, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens } } : {}),
-        }),
-      );
+      if (usage?.calls) await UsageLedger.report(caseId, undefined, usage);
+      else await ApiClient.graphUpdated(caseId).catch((err) => logger.warn("Graphify: callback to the API failed", { err, caseId }));
       return "built";
     } finally {
       await rebuildSchedule.unlock(caseId).catch(() => {});
