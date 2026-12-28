@@ -1,4 +1,7 @@
-import { GRAPHIFY_BATCH_ENABLED, GRAPHIFY_EVENTS_QUEUE_URL, GRAPHIFY_LLM_ENABLED, GRAPHIFY_LLM_MODEL, ILOVELAWYER_API_URL, isProduction, missingRequiredConfig } from "./config";
+import {
+  GRAPHIFY_BATCH_ENABLED, GRAPHIFY_BEDROCK_MODEL, GRAPHIFY_EVENTS_QUEUE_URL, GRAPHIFY_LLM_ENABLED, GRAPHIFY_LLM_FALLBACK, GRAPHIFY_LLM_MODEL,
+  GRAPHIFY_LLM_PRIMARY, ILOVELAWYER_API_URL, isProduction, missingRequiredConfig,
+} from "./config";
 import prisma from "./lib/prisma";
 import { connectRedis, disconnectRedis } from "./lib/redis";
 import GraphifyEventsQueue from "./queues/graphify-events.queue";
@@ -24,8 +27,11 @@ async function start() {
   CaseRebuildQueue.start();
   BatchExtractQueue.start();
   MetricsMonitor.start();
-  // Without OPENAI_API_KEY (or with GRAPHIFY_LLM_ENABLED=false) only the free links are made.
-  logger.info("Graphify worker started", { entityExtraction: GRAPHIFY_LLM_ENABLED, backfillBatches: GRAPHIFY_BATCH_ENABLED, model: GRAPHIFY_LLM_MODEL });
+  // Without OPENAI_API_KEY or Bedrock (or with GRAPHIFY_LLM_ENABLED=false) only the free links are made.
+  logger.info("Graphify worker started", {
+    entityExtraction: GRAPHIFY_LLM_ENABLED, backfillBatches: GRAPHIFY_BATCH_ENABLED, model: GRAPHIFY_LLM_MODEL,
+    primary: GRAPHIFY_LLM_PRIMARY, fallback: GRAPHIFY_LLM_FALLBACK, ...(GRAPHIFY_LLM_PRIMARY === "bedrock" || GRAPHIFY_LLM_FALLBACK === "bedrock" ? { bedrockModel: GRAPHIFY_BEDROCK_MODEL } : {}),
+  });
 
   const shutdown = async (signal: string) => {
     logger.info("Graphify worker shutting down", { signal });

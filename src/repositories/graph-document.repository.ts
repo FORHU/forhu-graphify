@@ -20,6 +20,7 @@ export interface NodeRow {
   id: string;
   name: string;
   mimeType: string | null;
+  extractionRevision?: string | null;
   communityId?: string | null;
   pageRank?: number;
 }
@@ -132,7 +133,7 @@ export default class GraphDocumentRepo {
   static listActiveNodes(caseId: string): Promise<NodeRow[]> {
     return prisma.graphDocument.findMany({
       where: { caseId, status: "ACTIVE" },
-      select: { id: true, name: true, mimeType: true, communityId: true, pageRank: true },
+      select: { id: true, name: true, mimeType: true, extractionRevision: true, communityId: true, pageRank: true },
       orderBy: { createdAt: "asc" },
     });
   }

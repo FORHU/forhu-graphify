@@ -13,6 +13,7 @@ const healthy = (): GraphifyMetrics => ({
   rebuilds: { due: 1, overdue: 0, last24h: { count: 10, failed: 0, p50Ms: 800, p95Ms: 3000, maxMs: 4000 }, failedLastHour: 0 },
   backfill: { pending: 0, submitted: 0, failed: 0, openBatches: 0, oldestOpenBatchMs: null },
   graph: { cases: 9, documents: 29, links: 11, entities: 30 },
+  llm: { primary: "openai", fallback: "none", openaiUnavailable: null },
 });
 
 describe("metrics and alarms", () => {
@@ -30,6 +31,14 @@ describe("metrics and alarms", () => {
     expect(alarmsFor(m).map((a) => a.code)).to.deep.equal([
       "DEAD_LETTERS", "QUEUE_BACKLOG", "REBUILDS_OVERDUE", "REBUILDS_FAILING", "SLOW_REBUILDS", "BACKFILL_FAILED", "BATCH_OVERDUE",
     ]);
+  });
+
+  it("alarms while OpenAI is skipped for credits or its key", () => {
+    const m = healthy();
+    m.llm = { primary: "openai", fallback: "bedrock", openaiUnavailable: "quota" };
+    const alarms = alarmsFor(m);
+    expect(alarms.map((a) => a.code)).to.deep.equal(["OPENAI_UNAVAILABLE"]);
+    expect(alarms[0].message).to.contain("out of credits");
   });
 
   it("alarms when the queues can't be read", () => {

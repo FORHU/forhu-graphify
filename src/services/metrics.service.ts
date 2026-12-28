@@ -1,4 +1,5 @@
-import { GRAPHIFY_EVENTS_DLQ_URL, GRAPHIFY_EVENTS_QUEUE_URL } from "../config";
+import { GRAPHIFY_EVENTS_DLQ_URL, GRAPHIFY_EVENTS_QUEUE_URL, GRAPHIFY_LLM_FALLBACK, GRAPHIFY_LLM_PRIMARY } from "../config";
+import { openAiSkipReason } from "../lib/llm";
 import { ALARM_QUEUE_BACKLOG, ALARM_REBUILD_FAILURES_PER_HOUR, ALARM_SLOW_REBUILD_MS, BATCH_OVERDUE_MS, REBUILD_OVERDUE_MS } from "../constants/thresholds.constants";
 import prisma from "../lib/prisma";
 import { rebuildSchedule } from "../lib/redis";
@@ -19,10 +20,12 @@ export interface GraphifyMetrics {
   };
   backfill: { pending: number; submitted: number; failed: number; openBatches: number; oldestOpenBatchMs: number | null };
   graph: { cases: number; documents: number; links: number; entities: number };
+  /** Which provider reads first, the fallback, and why OpenAI is being skipped ("quota", "auth") or null. */
+  llm: { primary: "openai" | "bedrock"; fallback: "bedrock" | "none"; openaiUnavailable: string | null };
 }
 
 export interface Alarm {
-  code: "SQS_UNREADABLE" | "DEAD_LETTERS" | "QUEUE_BACKLOG" | "REBUILDS_OVERDUE" | "REBUILDS_FAILING" | "SLOW_REBUILDS" | "BACKFILL_FAILED" | "BATCH_OVERDUE";
+  code: "SQS_UNREADABLE" | "DEAD_LETTERS" | "QUEUE_BACKLOG" | "REBUILDS_OVERDUE" | "REBUILDS_FAILING" | "SLOW_REBUILDS" | "BACKFILL_FAILED" | "BATCH_OVERDUE" | "OPENAI_UNAVAILABLE";
   message: string;
 }
 
@@ -42,6 +45,10 @@ export function alarmsFor(m: GraphifyMetrics): Alarm[] {
   if (m.rebuilds.failedLastHour >= ALARM_REBUILD_FAILURES_PER_HOUR) alarms.push({ code: "REBUILDS_FAILING", message: `${m.rebuilds.failedLastHour} case rebuilds failed in the last hour` });
   if ((m.rebuilds.last24h.p95Ms ?? 0) > ALARM_SLOW_REBUILD_MS) alarms.push({ code: "SLOW_REBUILDS", message: `Case rebuilds take ${Math.round(m.rebuilds.last24h.p95Ms! / 1000)} s at the 95th percentile` });
   if (m.backfill.failed) alarms.push({ code: "BACKFILL_FAILED", message: `${m.backfill.failed} backfill document(s) failed 3 times; run npm run backfill:status` });
+  if (m.llm.openaiUnavailable) {
+    const why = m.llm.openaiUnavailable === "quota" ? "out of credits or over a spend limit" : "refusing graphify's key";
+    alarms.push({ code: "OPENAI_UNAVAILABLE", message: `OpenAI is ${why}: documents are read through Bedrock and the backfill is held` });
+  }
   if ((m.backfill.oldestOpenBatchMs ?? 0) > BATCH_OVERDUE_MS) alarms.push({ code: "BATCH_OVERDUE", message: "An OpenAI batch has been open for over 25 hours" });
   return alarms;
 }
@@ -50,7 +57,7 @@ export default class MetricsSvc {
   static async snapshot(now = new Date()): Promise<GraphifyMetrics> {
     const dayAgo = new Date(now.getTime() - 24 * 3600_000);
     const hourAgo = new Date(now.getTime() - 3600_000);
-    const [events, deadLetters, schedule, builds, failedLastHour, items, openBatches, cases, documents, links, entities] = await Promise.all([
+    const [events, deadLetters, schedule, builds, failedLastHour, items, openBatches, cases, documents, links, entities, openaiUnavailable] = await Promise.all([
       queueDepth(GRAPHIFY_EVENTS_QUEUE_URL),
       queueDepth(GRAPHIFY_EVENTS_DLQ_URL),
       rebuildSchedule.counts(REBUILD_OVERDUE_MS).catch(() => null),
@@ -62,6 +69,7 @@ export default class MetricsSvc {
       prisma.graphDocument.count(),
       prisma.documentEdge.count({ where: { hiddenByClient: false } }),
       prisma.entity.count(),
+      openAiSkipReason(),
     ]);
     const durations = builds.filter((b) => b.finishedAt).map((b) => b.finishedAt!.getTime() - b.startedAt.getTime()).sort((a, b) => a - b);
     const byStatus = Object.fromEntries(items.map((i) => [i.status, i._count._all]));
@@ -88,6 +96,7 @@ export default class MetricsSvc {
         oldestOpenBatchMs: openBatches.length ? now.getTime() - openBatches[0].submittedAt.getTime() : null,
       },
       graph: { cases, documents, links, entities },
+      llm: { primary: GRAPHIFY_LLM_PRIMARY, fallback: GRAPHIFY_LLM_FALLBACK, openaiUnavailable },
     };
   }
 }
